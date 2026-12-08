@@ -1,0 +1,7 @@
+{
+  "api_key": {"type":"string","description":"OpenCode API Key","hint":"在 OpenCode Console 创建；不要通过群消息发送。","secret":true,"default":""},
+  "enable_go": {"type":"bool","description":"启用 Go 模型（适用官方支持的 Agent 用途）","default":true},
+  "enable_zen": {"type":"bool","description":"启用 Zen 按量计费模型（可能产生额外费用）","default":false},
+  "go_models": {"type":"list","description":"Go 模型筛选（留空自动导入账户可用模型）","default":[]},
+  "zen_models": {"type":"list","description":"Zen 模型筛选（留空导入有明示价格的可用文本模型）","default":[]}
+}
