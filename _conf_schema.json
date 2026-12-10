@@ -1,7 +1,10 @@
 {
-  "api_key": {"type":"string","description":"OpenCode API Key","hint":"在 OpenCode Console 创建；不要通过群消息发送。","secret":true,"default":""},
+  "api_key": {"type":"string","description":"OpenCode API Key","hint":"在 OpenCode Console 创建；不要通过群消息发送。AstrBot 仅遮罩显示，磁盘上仍是明文。","secret":true,"default":""},
+  "proxy": {"type":"string","description":"代理地址（可选）","hint":"留空表示直连 opencode.ai，且忽略环境变量里的 HTTP(S)_PROXY。填写如 http://127.0.0.1:7890 后，目录、用量和模型请求都走该代理。","default":""},
   "enable_go": {"type":"bool","description":"启用 Go 模型（适用官方支持的 Agent 用途）","default":true},
   "enable_zen": {"type":"bool","description":"启用 Zen 按量计费模型（可能产生额外费用）","default":false},
   "go_models": {"type":"list","description":"Go 模型筛选（留空自动导入账户可用模型）","default":[]},
-  "zen_models": {"type":"list","description":"Zen 模型筛选（留空导入有明示价格的可用文本模型）","default":[]}
+  "zen_models": {"type":"list","description":"Zen 模型筛选（留空导入有明示价格的可用文本模型）","default":[]},
+  "allow_free_models": {"type":"bool","description":"允许 Zen 免费/无明示价格模型","hint":"默认关闭：OpenCode 文档说明免费对话模型仅限官方客户端使用。仅在确认账户权限后开启。","default":false},
+  "sync_on_startup": {"type":"bool","description":"启动后在后台同步模型目录","hint":"关闭后启动更快，但需要手动执行 /ocsetup 才能刷新目录。","default":true}
 }
