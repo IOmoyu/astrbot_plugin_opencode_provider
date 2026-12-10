@@ -3,7 +3,7 @@ display_name: OpenCode 模型接入
 short_desc: 填入 OpenCode API Key，一键接入 Go / Zen 对话模型。
 desc: OpenCode Provider：通过官方 OpenCode API 在 AstrBot 原生模型提供商中接入 Go 与可选 Zen 对话模型，支持自动导入模型、逐会话 ID 与用量查询。
 author: IOmoyu
-version: "0.1.1"
+version: "0.2.0"
 category: provider_adapter
 astrbot_version: ">=4.30,<5"
 tags:
@@ -13,3 +13,4 @@ tags:
   - OpenCode Provider
   - 模型提供商
   - API
+repo: "https://github.com/IOmoyu/astrbot_plugin_opencode_provider"
