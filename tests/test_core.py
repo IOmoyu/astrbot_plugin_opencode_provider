@@ -42,6 +42,20 @@ CATALOG = {
     "console-other": {"models": {"private": {"type": "chat"}}},
 }
 
+GO_FREE_CATALOG = {
+    "opencode-go": {
+        "models": {
+            "kimi-k3": {
+                "type": "chat",
+                "cost": {"text": {"input": {"price": 1}, "output": {"price": 2}}},
+            },
+            "subq-savant-1.4-free": {"type": "chat"},
+            "beam-contributor": {"type": "chat"},
+            "iceman-contributor-free": {"type": "chat"},
+        }
+    }
+}
+
 SALT_A = "a" * 64
 SALT_B = "b" * 64
 
@@ -55,6 +69,18 @@ class CoreTest(unittest.TestCase):
 
     def test_filter(self):
         self.assertEqual(available_models(CATALOG, "go", ["kimi-k3"]), ["kimi-k3"])
+
+    def test_go_keeps_free_models(self):
+        # Go free/contributor models are callable from API clients (governed by
+        # workspace privacy/region settings), so they must not be filtered.
+        self.assertEqual(
+            available_models(GO_FREE_CATALOG, "go"),
+            ["beam-contributor", "iceman-contributor-free", "kimi-k3", "subq-savant-1.4-free"],
+        )
+        self.assertEqual(
+            available_models(GO_FREE_CATALOG, "go", allow_free=True),
+            ["beam-contributor", "iceman-contributor-free", "kimi-k3", "subq-savant-1.4-free"],
+        )
 
     def test_zen_filters_free(self):
         self.assertEqual(available_models(CATALOG, "zen"), ["glm-5.3"])

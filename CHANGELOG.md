@@ -2,6 +2,15 @@
 
 All notable changes to this plugin are documented here.
 
+## [Unreleased]
+
+### Documentation
+
+- 明确 Zen / Go 免费模型策略：Zen 免费模型仅限 OpenCode 官方客户端，插件默认排除；
+  Go 免费/Contributor 模型对外部客户端可用，插件保留导入（受工作区隐私/地区策略约束，
+  403 时在 Console → Settings › Privacy 开启训练数据付费端点并允许 Global）。
+- 新增回归测试锁定该策略，防止后续误把 Go 免费模型过滤掉。
+
 ## [0.2.0] - 2026-12-10
 
 审计修复版本。行为变更：Go 的 `x-opencode-session` 改为加盐哈希，升级后每个会话的标识会变化一次（仅影响 OpenCode 侧路由/缓存优化，不影响计费）。
