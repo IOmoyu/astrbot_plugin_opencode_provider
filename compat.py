@@ -35,6 +35,9 @@ except Exception as exc:  # pragma: no cover - depends on the host installation
 REQUIRED_MANAGER_ATTRS = (
     "acm",
     "resource_lock",
+    "inst_map",
+    "providers_config",
+    "provider_sources_config",
     "delete_provider",
     "create_provider",
     "update_provider",
@@ -44,8 +47,16 @@ REQUIRED_MANAGER_ATTRS = (
 
 def missing_host_api(manager: object) -> list[str]:
     """Return human-readable names of missing ProviderManager members."""
-    missing = [name for name in REQUIRED_MANAGER_ATTRS if not hasattr(manager, name)]
-    return [f"ProviderManager.{name}" for name in missing]
+    missing = [
+        f"ProviderManager.{name}" for name in REQUIRED_MANAGER_ATTRS if not hasattr(manager, name)
+    ]
+    acm = getattr(manager, "acm", None)
+    conf = getattr(acm, "default_conf", None)
+    if conf is None:
+        missing.append("ProviderManager.acm.default_conf")
+    elif not callable(getattr(conf, "save_config", None)):
+        missing.append("ProviderManager.acm.default_conf.save_config")
+    return missing
 
 
 def adapter_meta(adapter: str):

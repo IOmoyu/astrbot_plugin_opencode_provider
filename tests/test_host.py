@@ -5,6 +5,7 @@ and therefore require a full AstrBot installation (see .github/workflows/ci.yml)
 Host-independent policy tests live in ``test_core.py``.
 """
 
+import asyncio
 import json
 import unittest
 from types import SimpleNamespace
@@ -67,9 +68,21 @@ def _make_manager():
     )
 
 
+def _make_context(manager, *, hot=True):
+    context = SimpleNamespace(provider_manager=manager)
+    if hot:
+        # Simulate a running AstrBot (plugin installed/reloaded at runtime).
+        context._opencode_provider_loaded = True
+    return context
+
+
+def _make_plugin(manager, conf, *, hot=True):
+    context = _make_context(manager, hot=hot)
+    return OpenCodeProviderPlugin(context, conf), context
+
+
 BASE_CONF = {
     "api_key": "mock-not-a-real-token",
-    "proxy": "",
     "enable_go": True,
     "enable_zen": False,
     "allow_free_models": False,
@@ -102,6 +115,10 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         if task is not None and not task.done():
             await task
 
+    def _reset(self):
+        astrbot_config["provider"][:] = []
+        astrbot_config["provider_sources"][:] = []
+
     async def test_lifecycle_and_real_provider(self):
         requests = []
         manager = _make_manager()
@@ -110,7 +127,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         astrbot_config["provider_sources"][:] = []
         manager.providers_config = astrbot_config["provider"]
         conf = dict(BASE_CONF, enable_zen=True, zen_models=["glm-5.3"])
-        plugin = OpenCodeProviderPlugin(SimpleNamespace(provider_manager=manager), conf)
+        plugin, context = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -163,19 +180,19 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(astrbot_config["provider"], [untouched])
             self.assertNotIn(ADAPTER, provider_cls_map)
 
-            # A restart with the saved cache must restore the same models and
-            # the same per-install session salt without hitting the network.
-            await plugin.initialize()
-            await self._settle(plugin)
-            self.assertEqual(len(manager.inst_map), 4, plugin._status)
-            await plugin.terminate()
+            # Hot reload with saved cache must restore rows and instances.
+            reloaded = OpenCodeProviderPlugin(context, conf)
+            reloaded._get = get
+            await reloaded.initialize()
+            self.assertEqual(len(manager.inst_map), 4, reloaded._status)
+            await self._settle(reloaded)
+            await reloaded.terminate()
 
     async def test_session_salt_survives_restart(self):
         manager = _make_manager()
-        astrbot_config["provider"][:] = []
-        astrbot_config["provider_sources"][:] = []
+        self._reset()
         conf = dict(BASE_CONF, enable_zen=True, zen_models=["glm-5.3"])
-        plugin = OpenCodeProviderPlugin(SimpleNamespace(provider_manager=manager), conf)
+        plugin, context = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -195,26 +212,143 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             await plugin.terminate()
             self.assertEqual(OpenCodeProvider.runtime_salt, "")
 
-            restarted = OpenCodeProviderPlugin(SimpleNamespace(provider_manager=manager), conf)
+            restarted = OpenCodeProviderPlugin(context, conf)
             restarted._get = get
             await restarted.initialize()
             await self._settle(restarted)
             self.assertEqual(OpenCodeProvider.runtime_salt, first)
             await restarted.terminate()
 
+    async def test_sync_on_startup_false_restores_models(self):
+        manager = _make_manager()
+        self._reset()
+        conf = dict(BASE_CONF, enable_zen=False)
+        plugin, context = _make_plugin(manager, conf)
+
+        async def get(url):
+            return CATALOG
+
+        plugin._get = get
+        plugin._state_file.unlink(missing_ok=True)
+
+        with patch.object(
+            ProviderOpenAIOfficial, "_create_http_client", _mock_transport_client([])
+        ):
+            await plugin.initialize()
+            self.assertEqual(len(manager.inst_map), 3, plugin._status)
+            await plugin.terminate()
+
+            no_sync = dict(conf, sync_on_startup=False)
+            restarted = OpenCodeProviderPlugin(context, no_sync)
+            restarted._get = get
+            await restarted.initialize()
+            self.assertIsNone(restarted._refresh_task)
+            self.assertEqual(len(manager.inst_map), 3, restarted._status)
+            await restarted.terminate()
+
+    async def test_cold_start_restores_config_without_instances(self):
+        manager = _make_manager()
+        self._reset()
+        conf = dict(BASE_CONF, enable_zen=False)
+        plugin, _ = _make_plugin(manager, conf)
+
+        async def get(url):
+            return CATALOG
+
+        plugin._get = get
+        plugin._state_file.unlink(missing_ok=True)
+
+        with patch.object(
+            ProviderOpenAIOfficial, "_create_http_client", _mock_transport_client([])
+        ):
+            await plugin.initialize()
+            self.assertEqual(len(manager.inst_map), 3, plugin._status)
+            await plugin.terminate()
+
+            # Cold start: plugin init runs before ProviderManager.initialize().
+            cold_context = _make_context(manager, hot=False)
+            cold = OpenCodeProviderPlugin(cold_context, conf)
+            cold._get = get
+            await cold.initialize()
+            self.assertEqual(manager.inst_map, {}, cold._status)
+            rows = [p for p in astrbot_config["provider"] if p.get("type") == ADAPTER]
+            self.assertEqual(len(rows), 3, cold._status)
+            self.assertIn("等待宿主加载", cold._status)
+
+            # The host then loads every configured row exactly once.
+            for row in rows:
+                await manager.reload(row)
+            self.assertEqual(len(manager.inst_map), 3)
+            await cold.terminate()
+
+    async def test_background_sync_failure_keeps_restored_models(self):
+        manager = _make_manager()
+        self._reset()
+        conf = dict(BASE_CONF, enable_zen=False)
+        plugin, context = _make_plugin(manager, conf)
+
+        async def get(url):
+            return CATALOG
+
+        plugin._get = get
+        plugin._state_file.unlink(missing_ok=True)
+
+        with patch.object(
+            ProviderOpenAIOfficial, "_create_http_client", _mock_transport_client([])
+        ):
+            await plugin.initialize()
+            self.assertEqual(len(manager.inst_map), 3, plugin._status)
+            await plugin.terminate()
+
+            async def boom(url):
+                raise RuntimeError("simulated catalog failure")
+
+            restarted = OpenCodeProviderPlugin(context, conf)
+            restarted._get = boom
+            await restarted.initialize()
+            self.assertEqual(len(manager.inst_map), 3, restarted._status)
+            await self._settle(restarted)
+            self.assertEqual(len(manager.inst_map), 3)
+            self.assertIn("后台同步失败", restarted._status)
+            await restarted.terminate()
+
+    async def test_compat_gate_blocks_setup(self):
+        conf = dict(BASE_CONF, enable_zen=False)
+        broken_conf = dict(conf)
+        broken_conf["provider"] = []
+        broken_conf["provider_sources"] = []
+
+        class _BrokenManager:
+            def __init__(self):
+                self.acm = SimpleNamespace(default_conf=dict(broken_conf))
+                self.resource_lock = asyncio.Lock()
+                self.inst_map = {}
+                self.providers_config = []
+                self.provider_sources_config = []
+
+        plugin = OpenCodeProviderPlugin(
+            SimpleNamespace(provider_manager=_BrokenManager()), broken_conf
+        )
+        await plugin.initialize()
+        self.assertIn("版本不兼容", plugin._status)
+        replies = [reply async for reply in plugin.setup(_FakeEvent(""))]
+        self.assertIn("版本不兼容", replies[0])
+        self.assertNotIn(ADAPTER, provider_cls_map)
+        with self.assertRaises(RuntimeError):
+            await plugin._sync()
+
     async def test_native_provider_source_management(self):
         requests = []
         manager = _make_manager()
-        astrbot_config["provider"][:] = []
-        astrbot_config["provider_sources"][:] = []
+        self._reset()
         service = ProviderConfigService(
             SimpleNamespace(astrbot_config=astrbot_config, provider_manager=manager)
         )
         conf = dict(BASE_CONF, enable_zen=False)
-        plugin = OpenCodeProviderPlugin(SimpleNamespace(provider_manager=manager), conf)
+        plugin, context = _make_plugin(manager, conf)
         plugin._state_file.unlink(missing_ok=True)
 
-        async def get(url, _key, _proxy=None):
+        async def get(url, _key):
             return CATALOG
 
         # Test migration of a v0.1.0 row and same-ID preservation.
@@ -264,19 +398,20 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             # Hot reload restores native selections, not initial import defaults.
             await plugin.terminate()
             self.assertFalse(astrbot_config["provider_sources"])
-            await plugin.initialize()
-            await self._settle(plugin)
+            restarted = OpenCodeProviderPlugin(context, conf)
+            restarted._get = get
+            await restarted.initialize()
+            await self._settle(restarted)
             self.assertEqual(len(manager.inst_map), 0)
             self.assertEqual(service.get_provider_schema()["providers"][0]["id"], old["id"])
             self.assertFalse(service.get_provider_schema()["providers"][0]["enable"])
-            await plugin.terminate()
+            await restarted.terminate()
 
     async def test_invalid_whitelist_keeps_existing_configuration(self):
         manager = _make_manager()
-        astrbot_config["provider"][:] = []
-        astrbot_config["provider_sources"][:] = []
+        self._reset()
         conf = dict(BASE_CONF, enable_zen=False)
-        plugin = OpenCodeProviderPlugin(SimpleNamespace(provider_manager=manager), conf)
+        plugin, _ = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -305,10 +440,9 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_terminate_recovers_from_cleanup_failure(self):
         manager = _make_manager()
-        astrbot_config["provider"][:] = []
-        astrbot_config["provider_sources"][:] = []
+        self._reset()
         conf = dict(BASE_CONF, enable_zen=False)
-        plugin = OpenCodeProviderPlugin(SimpleNamespace(provider_manager=manager), conf)
+        plugin, context = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -333,17 +467,18 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             # The adapter must be unregistered even when cleanup failed...
             self.assertNotIn(ADAPTER, provider_cls_map)
             # ...and the next load must be able to register it again.
-            await plugin.initialize()
-            await self._settle(plugin)
+            reloaded = OpenCodeProviderPlugin(context, conf)
+            reloaded._get = get
+            await reloaded.initialize()
+            await self._settle(reloaded)
             self.assertIn(ADAPTER, provider_cls_map)
-            await plugin.terminate()
+            await reloaded.terminate()
 
     async def test_http_guard_rejects_unexpected_requests(self):
         manager = _make_manager()
-        astrbot_config["provider"][:] = []
-        astrbot_config["provider_sources"][:] = []
+        self._reset()
         conf = dict(BASE_CONF, enable_zen=False)
-        plugin = OpenCodeProviderPlugin(SimpleNamespace(provider_manager=manager), conf)
+        plugin, _ = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -390,11 +525,8 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_group_chat_commands_hide_account_details(self):
         manager = _make_manager()
-        astrbot_config["provider"][:] = []
-        astrbot_config["provider_sources"][:] = []
-        plugin = OpenCodeProviderPlugin(
-            SimpleNamespace(provider_manager=manager), dict(BASE_CONF, enable_zen=False)
-        )
+        self._reset()
+        plugin, _ = _make_plugin(manager, dict(BASE_CONF, enable_zen=False))
         group_event = _FakeEvent("123456")
         replies = [reply async for reply in plugin.setup(group_event)]
         self.assertEqual(len(replies), 1)

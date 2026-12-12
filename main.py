@@ -88,21 +88,18 @@ def _friendly_error(exc: BaseException) -> str:
     return f"操作失败（{type(exc).__name__}）"
 
 
-async def api_get(url, key, proxy=None):
+async def api_get(url, key):
     """GET a JSON document from the fixed OpenCode origin.
 
-    The auxiliary client never follows redirects, ignores ambient proxy
-    environment variables unless a proxy is configured explicitly, and caps the
-    response size, so the API key cannot be redirected to an unexpected host.
+    Proxy behaviour is inherited from AstrBot (process environment variables and
+    provider/model-level overrides); the auxiliary request only pins the origin,
+    refuses redirects and caps the response size, so the API key cannot be
+    redirected to an unexpected host.
     """
-    kwargs = {
-        "timeout": REQUEST_TIMEOUT,
-        "follow_redirects": False,
-        "trust_env": False,
-    }
-    if proxy:
-        kwargs["proxy"] = proxy
-    async with httpx.AsyncClient(**kwargs) as client:
+    async with httpx.AsyncClient(
+        timeout=REQUEST_TIMEOUT,
+        follow_redirects=False,
+    ) as client:
         response = await client.get(
             url,
             headers={
@@ -130,7 +127,6 @@ class OpenCodeProvider(ProviderOpenAIOfficial):
     """The official SDK adapter, with a scoped OpenCode source and catalog."""
 
     api_key = ""
-    proxy = ""
     allow_free = False
     allowed_models = {}
     enabled_plans = set()
@@ -146,14 +142,13 @@ class OpenCodeProvider(ProviderOpenAIOfficial):
         config = dict(provider_config)
         config["key"] = [self.api_key]
         config["custom_headers"] = {"User-Agent": USER_AGENT}
-        config["proxy"] = self.proxy
         self.plan = plan
         self.fallback = uuid.uuid4().hex
         super().__init__(config, provider_settings)
 
     async def get_models(self):
         # Called by the native provider-source Refresh Models action.
-        payload = await api_get(CATALOG, self.api_key, self.proxy)
+        payload = await api_get(CATALOG, self.api_key)
         models = available_models(payload, self.plan, allow_free=self.allow_free)
         type(self).allowed_models[self.plan] = set(models)
         return models
@@ -218,15 +213,12 @@ class OpenCodeProviderPlugin(Star):
         self._state_dirty = False
         self._refresh_task: asyncio.Task | None = None
         self._compat_missing: list[str] = []
+        self._pending_startup_sync = False
 
     # ------------------------------------------------------------------ config
     @property
     def _api_key(self) -> str:
         return str(self.config.get("api_key") or "").strip()
-
-    @property
-    def _proxy(self) -> str:
-        return str(self.config.get("proxy") or "").strip()
 
     @property
     def _allow_free(self) -> bool:
@@ -260,7 +252,7 @@ class OpenCodeProviderPlugin(Star):
         return sorted(m for m in self.config.get(plan + "_models", []) if isinstance(m, str))
 
     async def _get(self, url):
-        return await api_get(url, self._api_key, self._proxy)
+        return await api_get(url, self._api_key)
 
     # ------------------------------------------------------------------- state
     def _read_state(self) -> dict:
@@ -311,17 +303,19 @@ class OpenCodeProviderPlugin(Star):
             ],
         }
 
-    def _publish_runtime(self, *, api_key, proxy, enabled, allowed, allow_free, salt):
+    def _publish_runtime(self, *, api_key, enabled, allowed, allow_free, salt):
         """Atomically replace the class-level runtime snapshot used by instances."""
         OpenCodeProvider.api_key = api_key
-        OpenCodeProvider.proxy = proxy
         OpenCodeProvider.allow_free = allow_free
         OpenCodeProvider.enabled_plans = enabled
         OpenCodeProvider.allowed_models = allowed
         OpenCodeProvider.runtime_salt = salt
 
-    def _hydrate_runtime(self) -> bool:
-        """Restore salt/allowlist from disk so start-up needs no network."""
+    def _hydrate_runtime(self):
+        """Restore salt/allowlist from disk so start-up needs no network.
+
+        Returns the parsed state when a complete cache exists, otherwise None.
+        """
         state = self._read_state()
         salt = self._ensure_salt(state)
         enabled = self._enabled_plans
@@ -330,7 +324,7 @@ class OpenCodeProviderPlugin(Star):
             entry = state.get(plan)
             models = entry.get("models") if isinstance(entry, dict) else None
             if not isinstance(models, list):
-                return False
+                return None
             names = {
                 row["model"]
                 for row in models
@@ -339,11 +333,10 @@ class OpenCodeProviderPlugin(Star):
                 and MODEL_ID.fullmatch(row["model"]) is not None
             }
             if not names:
-                return False
+                return None
             allowed[plan] = names
         self._publish_runtime(
             api_key=self._api_key,
-            proxy=self._proxy,
             enabled=enabled,
             allowed=allowed,
             allow_free=self._allow_free,
@@ -353,7 +346,75 @@ class OpenCodeProviderPlugin(Star):
             self._write_state(state)
             self._state_dirty = False
         self._state = state
-        return True
+        return state
+
+    def _compat_blocked(self) -> str | None:
+        if not self._compat_missing:
+            return None
+        return "AstrBot 版本不兼容：缺少 " + "、".join(self._compat_missing)
+
+    def _mark_loaded(self):
+        """Remember on the shared Context that the plugin already ran once."""
+        with contextlib.suppress(Exception):
+            self.context._opencode_provider_loaded = True
+
+    def _host_already_initialized(self) -> bool:
+        """Whether ProviderManager already loaded its providers.
+
+        AstrBot starts plugins *before* ProviderManager, so on a cold start the
+        cached config must only be restored (the host loads it right after);
+        after a hot reload/install the host will not load newly added rows, so
+        instances have to be created here.
+        """
+        if getattr(self.context, "_opencode_provider_loaded", False):
+            return True
+        manager = self.manager
+        return bool(
+            getattr(manager, "inst_map", None)
+            or getattr(manager, "provider_insts", None)
+            or getattr(manager, "curr_provider_inst", None) is not None
+        )
+
+    def _restore_config_from_state(self, state) -> list[dict]:
+        """Re-create owned sources/model rows from cache without loading them."""
+        host = self._host_config
+        sources = host.setdefault("provider_sources", [])
+        providers = host.setdefault("provider", [])
+        existing_ids = {p.get("id") for p in providers if isinstance(p, dict)}
+        restored: list[dict] = []
+        changed = False
+        for plan in self._enabled_plans:
+            if self._source(plan) is None:
+                sources.append(make_source(plan))
+                changed = True
+            allowed = OpenCodeProvider.allowed_models.get(plan, set())
+            entry = state.get(plan)
+            rows = entry.get("models") if isinstance(entry, dict) else None
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                model, provider_id = row.get("model"), row.get("id")
+                if not isinstance(model, str) or not isinstance(provider_id, str):
+                    continue
+                if model not in allowed or provider_id in existing_ids:
+                    continue
+                cfg = native_model(
+                    plan,
+                    model,
+                    provider_id=provider_id,
+                    enable=bool(row.get("enable", True)),
+                )
+                providers.append(cfg)
+                existing_ids.add(provider_id)
+                restored.append(cfg)
+                changed = True
+        if changed:
+            self.manager.provider_sources_config = sources
+            self.manager.providers_config = providers
+            host.save_config()
+        return restored
 
     # -------------------------------------------------------------- lifecycle
     async def initialize(self):
@@ -373,8 +434,34 @@ class OpenCodeProviderPlugin(Star):
                 type(exc).__name__,
             )
             return
-        if self._hydrate_runtime():
-            self._status = "已从本地缓存加载模型目录，正在后台同步"
+        cold_start = not self._host_already_initialized()
+        self._mark_loaded()
+        state = self._hydrate_runtime()
+
+        if cold_start:
+            # AstrBot starts plugins before ProviderManager: restore config only
+            # and let the host instantiate the rows; importing/instantiating
+            # here would create duplicate provider instances.
+            if state is not None:
+                restored = self._restore_config_from_state(state)
+                self._status = f"已从本地缓存恢复 {len(restored)} 个模型配置，等待宿主加载。"
+            else:
+                self._status = "首次启动，等待宿主初始化后导入模型目录。"
+            self._pending_startup_sync = bool(self.config.get("sync_on_startup", True))
+            return
+
+        if state is not None:
+            restored = self._restore_config_from_state(state)
+            errors: list[str] = []
+            for cfg in restored:
+                try:
+                    await self.manager.reload(cfg)
+                except Exception as exc:  # noqa: BLE001 - keep the rest
+                    errors.append(f"恢复 {cfg['model']}：" + _friendly_error(exc))
+            loaded = sum(1 for cfg in restored if cfg.get("id") in self.manager.inst_map)
+            self._status = f"已从本地缓存恢复 {loaded} 个模型。"
+            if errors:
+                self._status += f" {len(errors)} 项需注意：{errors[0]}"
             if self.config.get("sync_on_startup", True):
                 self._spawn_refresh()
             return
@@ -400,6 +487,15 @@ class OpenCodeProviderPlugin(Star):
                 "OpenCode Provider: initial import failed (%s)",
                 type(exc).__name__,
             )
+
+    @filter.on_astrbot_loaded()
+    async def _after_host_loaded(self):
+        """Cold start: run the deferred sync once ProviderManager is ready."""
+        if not self._pending_startup_sync:
+            return
+        self._pending_startup_sync = False
+        if self._api_key and not self._compat_missing:
+            self._spawn_refresh()
 
     def _spawn_refresh(self):
         if self._refresh_task is not None and not self._refresh_task.done():
@@ -448,7 +544,6 @@ class OpenCodeProviderPlugin(Star):
     def _unregister(self):
         unregister_adapter(ADAPTER, OpenCodeProvider)
         OpenCodeProvider.api_key = ""
-        OpenCodeProvider.proxy = ""
         OpenCodeProvider.allow_free = False
         OpenCodeProvider.allowed_models = {}
         OpenCodeProvider.enabled_plans = set()
@@ -494,30 +589,32 @@ class OpenCodeProviderPlugin(Star):
         return errors
 
     async def _sync(self, catalog=None):
+        blocked = self._compat_blocked()
+        if blocked:
+            raise RuntimeError(blocked)
         async with self._lock:
             if not self._registered:
                 self._register()
             if catalog is None:
                 catalog = await self._get(CATALOG)
             api_key = self._api_key
-            proxy = self._proxy
             allow_free = self._allow_free
             enabled = self._enabled_plans
             key_changed = (
-                OpenCodeProvider.api_key != api_key
-                or OpenCodeProvider.proxy != proxy
-                or OpenCodeProvider.allow_free != allow_free
+                OpenCodeProvider.api_key != api_key or OpenCodeProvider.allow_free != allow_free
             )
             selections = {plan: self._selection(plan) for plan in SOURCE_IDS}
             reports = {}
             problems: list[str] = []
             for plan in SOURCE_IDS:
                 selected = selections[plan]
-                if not selected:
+                # Disabled plans are not imported, so their stale whitelist must
+                # not raise or warn.
+                if plan not in enabled or not selected:
                     reports[plan] = None
                     continue
                 report = selection_report(catalog, plan, selected, allow_free=allow_free)
-                if plan in enabled and not report["valid"]:
+                if not report["valid"]:
                     details = []
                     if report["unknown"]:
                         details.append("目录中不存在：" + "、".join(report["unknown"]))
@@ -540,7 +637,6 @@ class OpenCodeProviderPlugin(Star):
             salt = self._ensure_salt(state)
             self._publish_runtime(
                 api_key=api_key,
-                proxy=proxy,
                 enabled=enabled,
                 allowed=allowed,
                 allow_free=allow_free,
@@ -707,6 +803,10 @@ class OpenCodeProviderPlugin(Star):
         if not self._api_key:
             yield event.plain_result("请先在插件配置填写 OpenCode API Key。")
             return
+        blocked = self._compat_blocked()
+        if blocked:
+            yield event.plain_result(blocked)
+            return
         try:
             await self._sync()
         except Exception as exc:  # noqa: BLE001
@@ -733,6 +833,7 @@ class OpenCodeProviderPlugin(Star):
 
     # -------------------------------------------------------------- teardown
     async def terminate(self):
+        self._mark_loaded()
         task = self._refresh_task
         if task is not None and not task.done():
             task.cancel()
