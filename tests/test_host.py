@@ -6,6 +6,7 @@ Host-independent policy tests live in ``test_core.py``.
 """
 
 import asyncio
+import copy
 import json
 import unittest
 from types import SimpleNamespace
@@ -269,9 +270,16 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             cold_context = _make_context(manager, hot=False)
             cold = OpenCodeProviderPlugin(cold_context, conf)
             cold._get = get
+            # Clean up even if an assertion below fails, so the adapter does
+            # not leak into the next test.
+            self.addAsyncCleanup(cold.terminate)
             await cold.initialize()
             self.assertEqual(manager.inst_map, {}, cold._status)
-            rows = [p for p in astrbot_config["provider"] if p.get("type") == ADAPTER]
+            rows = [
+                p
+                for p in astrbot_config["provider"]
+                if p.get("provider_source_id") == SOURCE_IDS["go"]
+            ]
             self.assertEqual(len(rows), 3, cold._status)
             self.assertIn("等待宿主加载", cold._status)
 
@@ -280,6 +288,56 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
                 await manager.reload(row)
             self.assertEqual(len(manager.inst_map), 3)
             await cold.terminate()
+
+    async def test_restore_skips_foreign_source_with_same_id(self):
+        manager = _make_manager()
+        self._reset()
+        conf = dict(BASE_CONF, enable_zen=False)
+        plugin, context = _make_plugin(manager, conf)
+
+        async def get(url):
+            return CATALOG
+
+        plugin._get = get
+        plugin._state_file.unlink(missing_ok=True)
+
+        with patch.object(
+            ProviderOpenAIOfficial, "_create_http_client", _mock_transport_client([])
+        ):
+            await plugin.initialize()
+            self.assertEqual(len(manager.inst_map), 3, plugin._status)
+            await plugin.terminate()
+
+            # A user re-created a source with the same ID; it is not ours and
+            # must neither receive restored models nor be modified.
+            astrbot_config["provider_sources"].append(
+                {
+                    "id": SOURCE_IDS["go"],
+                    "provider": "openai",
+                    "type": "openai_chat_completion",
+                    "provider_type": "chat_completion",
+                    "key": [],
+                    "api_base": "https://foreign.invalid/v1",
+                }
+            )
+            before_sources = copy.deepcopy(astrbot_config["provider_sources"])
+
+            restarted = OpenCodeProviderPlugin(context, conf)
+            restarted._get = get
+            self.addAsyncCleanup(restarted.terminate)
+            await restarted.initialize()
+            await self._settle(restarted)
+
+            self.assertEqual(
+                [
+                    p
+                    for p in astrbot_config["provider"]
+                    if p.get("provider_source_id") == SOURCE_IDS["go"]
+                ],
+                [],
+            )
+            self.assertEqual(astrbot_config["provider_sources"], before_sources)
+            await restarted.terminate()
 
     async def test_background_sync_failure_keeps_restored_models(self):
         manager = _make_manager()

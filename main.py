@@ -384,7 +384,12 @@ class OpenCodeProviderPlugin(Star):
         restored: list[dict] = []
         changed = False
         for plan in self._enabled_plans:
-            if self._source(plan) is None:
+            source = self._source(plan)
+            if source is not None and not source_owned(source):
+                # A user-created source reusing our ID must be left untouched
+                # (mirrors the collision handling in _sync_plan).
+                continue
+            if source is None:
                 sources.append(make_source(plan))
                 changed = True
             allowed = OpenCodeProvider.allowed_models.get(plan, set())
