@@ -8,6 +8,7 @@ Host-independent policy tests live in ``test_core.py``.
 import asyncio
 import copy
 import json
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -1366,6 +1367,215 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls["summary"], 2)
         await plugin.terminate()
         self.assertEqual(stats["routes"], [])
+
+    async def test_dashboard_summary_cache_bound_to_credential_and_snapshot(self):
+        manager = _make_manager()
+        self._reset()
+        plugin, _, _ = _make_plugin(manager, dict(BASE_CONF, enable_zen=False))
+        today = datetime.now(timezone.utc).date()
+        yday = max(today - timedelta(days=1), today.replace(day=1)).isoformat()
+        tday = today.isoformat()
+        header = (
+            "day,user_type,user_id,user_name,provider,model,requests,input_tokens,"
+            "output_tokens,cache_read_tokens,cache_write_5m_tokens,"
+            "cache_write_1h_tokens,cost_micro_cents,cost_usd"
+        )
+
+        def csv_for(key):
+            if key == "key-b":
+                rows = [f"{tday},member,user_b,Bee,opencode,model-b,3,300,60,0,0,0,750000000,7.50"]
+            else:
+                rows = [
+                    f"{yday},member,user_a,Ada,opencode-go,model-a,10,1000,200,0,0,0,2500000000,25.00"
+                ]
+            return "\r\n".join([header, *rows]) + "\r\n"
+
+        async def fake_csv(url, key):
+            return csv_for(key)
+
+        original_summary = plugin_main.summarize_usage
+        gate = threading.Event()
+        calls = {"n": 0}
+
+        def gated_summary(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                gate.wait(timeout=3)
+            return original_summary(*args, **kwargs)
+
+        plugin._export_cache = None
+        plugin._summary_cache = {}
+        plugin.config["api_key"] = "key-a"
+        request = SimpleNamespace(query={}, username="admin")
+        with (
+            patch.object(plugin_main, "api_get_csv", fake_csv),
+            patch.object(plugin_main, "summarize_usage", gated_summary),
+            patch.object(plugin_main, "request", request),
+            patch.object(plugin_main, "budget_next_boundary", lambda *a, **k: 300.0),
+            patch.object(plugin_main, "_utc_now_iso", lambda: "2026-12-15T10:00:00Z"),
+        ):
+            rows_a, fetched_a, snap_a = await plugin._export_rows_cached(force=True, key="key-a")
+            # Workspace A's summary worker starts (blocked) while A is current.
+            stale_task = asyncio.create_task(
+                plugin._usage_summary_cached(rows_a, "7d", fetched_a, key="key-a", snapshot=snap_a)
+            )
+            for _ in range(100):
+                if calls["n"] == 1:
+                    break
+                await asyncio.sleep(0.01)
+            # Rotate to B and fetch a new export in the same wall-clock second.
+            plugin.config["api_key"] = "key-b"
+            rows_b, fetched_b, snap_b = await plugin._export_rows_cached(force=True, key="key-b")
+            self.assertEqual(fetched_a, fetched_b)
+            self.assertNotEqual(snap_a, snap_b)
+            # Let A's superseded worker finish; it must not repopulate the cache.
+            gate.set()
+            stale = await asyncio.wait_for(stale_task, timeout=3)
+            self.assertAlmostEqual(stale["totals"]["cost_usd"], 25.0)
+            self.assertEqual(plugin._summary_cache, {})
+            # B's aggregate is bound to B's key + snapshot, never A's.
+            sum_b = await plugin._usage_summary_cached(
+                rows_b, "7d", fetched_b, key="key-b", snapshot=snap_b
+            )
+            self.assertAlmostEqual(sum_b["totals"]["cost_usd"], 7.5)
+            self.assertEqual(sum_b["totals"]["requests"], 3)
+            self.assertEqual(sum_b["top_models"][0]["model"], "model-b")
+            # Cached reuse for the current key+snapshot.
+            sum_b_again = await plugin._usage_summary_cached(
+                rows_b, "7d", fetched_b, key="key-b", snapshot=snap_b
+            )
+            self.assertIs(sum_b_again, sum_b)
+            self.assertEqual(calls["n"], 2)
+            self.assertEqual(
+                list(plugin._summary_cache), [("key-b", snap_b, "7d", today.isoformat())]
+            )
+        await plugin.terminate()
+
+    async def test_dashboard_budget_cache_uses_input_snapshots_and_rejects_stale(self):
+        manager = _make_manager()
+        self._reset()
+        plugin, _, _ = _make_plugin(manager, dict(BASE_CONF, enable_zen=False))
+        key = BASE_CONF["api_key"]
+        today = datetime.now(timezone.utc).date()
+        tday = today.isoformat()
+        header = (
+            "day,user_type,user_id,user_name,provider,model,requests,input_tokens,"
+            "output_tokens,cache_read_tokens,cache_write_5m_tokens,"
+            "cache_write_1h_tokens,cost_micro_cents,cost_usd"
+        )
+        rows_csv = (
+            header
+            + "\r\n"
+            + f"{tday},member,user_a,Ada,opencode-go,model-a,10,1000,200,0,0,0,2500000000,25.00"
+            + "\r\n"
+        )
+
+        def policy(limit):
+            return [
+                {
+                    "id": f"p_{limit}",
+                    "audience": {"mode": "workspace"},
+                    "rules": [
+                        {
+                            "kind": "budget",
+                            "limitDollars": limit,
+                            "period": "month",
+                            "scope": "combined",
+                            "per": "set",
+                            "selector": {},
+                        }
+                    ],
+                }
+            ]
+
+        gate = asyncio.Event()
+        started = asyncio.Event()
+        policy_calls = 0
+
+        async def fake_api_get(url, key_arg=None):
+            nonlocal policy_calls
+            if url == CONSOLE_BUDGET_POLICIES:
+                policy_calls += 1
+                if policy_calls == 1:
+                    started.set()
+                    await gate.wait()
+                    return policy(100)
+                return policy(10)
+            raise AssertionError(f"unexpected api_get {url}")
+
+        async def fake_csv(url, key_arg):
+            return rows_csv
+
+        plugin.config["api_key"] = key
+        plugin._export_cache = None
+        plugin._budgets_cache = None
+        plugin._budget_result_cache = None
+        with (
+            patch.object(plugin_main, "api_get", fake_api_get),
+            patch.object(plugin_main, "api_get_csv", fake_csv),
+            patch.object(plugin_main, "budget_next_boundary", lambda *a, **k: 300.0),
+        ):
+            rows, _fetched, export_snap = await plugin._export_rows_cached(force=True, key=key)
+            first = asyncio.create_task(plugin._budget_policies_cached(force=True, key=key))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            second = asyncio.create_task(plugin._budget_policies_cached(force=True, key=key))
+            policies_new, token_new = await asyncio.wait_for(second, timeout=2)
+            gate.set()
+            policies_old, token_old = await asyncio.wait_for(first, timeout=2)
+            # The raw policy cache keeps the newer response; tokens are distinct.
+            self.assertIs(plugin._budgets_cache[2], policies_new)
+            self.assertEqual(plugin._budgets_cache[3], token_new)
+            self.assertNotEqual(token_old, token_new)
+
+            # A superseded caller (old token) returns its own view but must not
+            # publish it: its inputs are no longer current.
+            stale = await plugin._budget_result_cached(
+                policies_old,
+                rows,
+                None,
+                key=key,
+                export_snapshot=export_snap,
+                policies_snapshot=token_old,
+                members_snapshot=None,
+                members_required=False,
+            )
+            self.assertIsNone(plugin._budget_result_cache)
+            self.assertEqual(stale["policies"][0]["rules"][0]["limit"], 100.0)
+            self.assertTrue(stale["policies"][0]["rules"][0]["within"])
+
+            # The current caller caches under the actual input snapshot IDs.
+            fresh = await plugin._budget_result_cached(
+                policies_new,
+                rows,
+                None,
+                key=key,
+                export_snapshot=export_snap,
+                policies_snapshot=token_new,
+                members_snapshot=None,
+                members_required=False,
+            )
+            self.assertIsNotNone(plugin._budget_result_cache)
+            cache_key = plugin._budget_result_cache[1]
+            self.assertEqual(cache_key[0], key)
+            self.assertEqual(cache_key[1], export_snap)
+            self.assertEqual(cache_key[2], token_new)
+            self.assertAlmostEqual(fresh["policies"][0]["rules"][0]["spent"], 25.0)
+            self.assertEqual(fresh["policies"][0]["rules"][0]["limit"], 10.0)
+            self.assertFalse(fresh["policies"][0]["rules"][0]["within"])
+
+            # Same snapshots reuse the cached result; a changed policy token misses.
+            again = await plugin._budget_result_cached(
+                policies_new,
+                rows,
+                None,
+                key=key,
+                export_snapshot=export_snap,
+                policies_snapshot=token_new,
+                members_snapshot=None,
+                members_required=False,
+            )
+            self.assertIs(plugin._budget_result_cache[2], again)
+        await plugin.terminate()
 
     async def test_api_get_accepts_json_arrays(self):
         class FakeResponse:

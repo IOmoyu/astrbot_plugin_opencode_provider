@@ -319,9 +319,9 @@ class OpenCodeProviderPlugin(Star):
         self._usage_cache: tuple[float, str, dict] | None = None
         self._account_cache: tuple[float, str, dict] | None = None
         self._models_cache: tuple[float, dict] | None = None
-        self._export_cache: tuple[float, str, list, str] | None = None
-        self._budgets_cache: tuple[float, str, list] | None = None
-        self._members_cache: tuple[float, str, dict] | None = None
+        self._export_cache: tuple[float, str, list, str, str] | None = None
+        self._budgets_cache: tuple[float, str, list, str] | None = None
+        self._members_cache: tuple[float, str, dict, str] | None = None
         # Derived aggregates are keyed by upstream snapshot metadata so polling
         # does not repeat CPU-heavy work on the event loop.
         self._summary_cache: dict[tuple[str, str, str], dict] = {}
@@ -1073,7 +1073,7 @@ class OpenCodeProviderPlugin(Star):
 
     async def _export_rows_cached(
         self, *, force: bool = False, key: str | None = None
-    ) -> tuple[list, str]:
+    ) -> tuple[list, str, str]:
         pinned = self._api_key if key is None else key
         now = time.monotonic()
         cache = self._export_cache
@@ -1083,18 +1083,21 @@ class OpenCodeProviderPlugin(Star):
             and cache[1] == pinned
             and now - cache[0] < EXPORT_CACHE_SECONDS
         ):
-            return cache[2], cache[3]
+            return cache[2], cache[3], cache[4]
         gen = self._bump_generation("_export_gen")
         text = await api_get_csv(f"{CONSOLE_USAGE_EXPORT}?range=90d", pinned)
         rows = await asyncio.to_thread(parse_usage_csv, text)
         fetched_at = _utc_now_iso()
+        snapshot = secrets.token_hex(8)
         if gen == self._export_gen and pinned == self._api_key:
-            self._export_cache = (time.monotonic(), pinned, rows, fetched_at)
+            self._export_cache = (time.monotonic(), pinned, rows, fetched_at, snapshot)
             self._summary_cache = {}
             self._budget_result_cache = None
-        return rows, fetched_at
+        return rows, fetched_at, snapshot
 
-    async def _budget_policies_cached(self, *, force: bool = False, key: str | None = None) -> list:
+    async def _budget_policies_cached(
+        self, *, force: bool = False, key: str | None = None
+    ) -> tuple[list, str]:
         pinned = self._api_key if key is None else key
         now = time.monotonic()
         cache = self._budgets_cache
@@ -1104,7 +1107,7 @@ class OpenCodeProviderPlugin(Star):
             and cache[1] == pinned
             and now - cache[0] < BUDGET_CACHE_SECONDS
         ):
-            return cache[2]
+            return cache[2], cache[3]
         gen = self._bump_generation("_budgets_gen")
         raw = await api_get(CONSOLE_BUDGET_POLICIES, pinned)
         if isinstance(raw, list):
@@ -1113,12 +1116,15 @@ class OpenCodeProviderPlugin(Star):
             policies = raw["items"]
         else:
             raise ValueError("预算接口返回的数据格式异常")
+        snapshot = secrets.token_hex(8)
         if gen == self._budgets_gen and pinned == self._api_key:
-            self._budgets_cache = (time.monotonic(), pinned, policies)
+            self._budgets_cache = (time.monotonic(), pinned, policies, snapshot)
             self._budget_result_cache = None
-        return policies
+        return policies, snapshot
 
-    async def _members_cached(self, *, force: bool = False, key: str | None = None) -> dict:
+    async def _members_cached(
+        self, *, force: bool = False, key: str | None = None
+    ) -> tuple[dict, str]:
         pinned = self._api_key if key is None else key
         now = time.monotonic()
         cache = self._members_cache
@@ -1128,7 +1134,7 @@ class OpenCodeProviderPlugin(Star):
             and cache[1] == pinned
             and now - cache[0] < MEMBERS_CACHE_SECONDS
         ):
-            return cache[2]
+            return cache[2], cache[3]
         gen = self._bump_generation("_members_gen")
         members: dict = {}
         cursor = None
@@ -1144,26 +1150,86 @@ class OpenCodeProviderPlugin(Star):
         else:
             if isinstance(cursor, str) and cursor:
                 raise ValueError("成员数量超过分页上限（1000），无法完整计算标签分组预算")
+        snapshot = secrets.token_hex(8)
         if gen == self._members_gen and pinned == self._api_key:
-            self._members_cache = (time.monotonic(), pinned, members)
+            self._members_cache = (time.monotonic(), pinned, members, snapshot)
             self._budget_result_cache = None
-        return members
+        return members, snapshot
 
     async def _usage_summary_cached(
-        self, rows: list, range_key: str, fetched_at: str, *, force: bool = False
+        self,
+        rows: list,
+        range_key: str,
+        fetched_at: str,
+        *,
+        key: str,
+        snapshot: str,
+        force: bool = False,
     ) -> dict:
-        """Aggregate export rows off the event loop and reuse the result."""
+        """Aggregate export rows off the event loop and reuse the result.
+
+        Cache entries are bound to the pinned credential and the unique export
+        snapshot (not the second-resolution ``fetched_at``), so same-second
+        fetches from different workspaces can never share an aggregate.  A
+        superseded worker returns its own result but never repopulates the
+        cache.
+        """
         today = datetime.now(timezone.utc).date().isoformat()
-        cache_key = (fetched_at, range_key, today)
+        cache_key = (key, snapshot, range_key, today)
         if not force:
             cached = self._summary_cache.get(cache_key)
             if cached is not None:
                 return cached
         summary = await asyncio.to_thread(summarize_usage, rows, range_key)
-        if len(self._summary_cache) >= SUMMARY_CACHE_MAX:
-            self._summary_cache.clear()
-        self._summary_cache[cache_key] = summary
+        export_cache = self._export_cache
+        still_current = (
+            key == self._api_key
+            and export_cache is not None
+            and export_cache[1] == key
+            and export_cache[4] == snapshot
+        )
+        if still_current:
+            if len(self._summary_cache) >= SUMMARY_CACHE_MAX:
+                self._summary_cache.clear()
+            self._summary_cache[cache_key] = summary
         return summary
+
+    def _budget_inputs_current(
+        self,
+        *,
+        key: str,
+        rows,
+        export_snapshot: str | None,
+        policies_snapshot: str,
+        members,
+        members_snapshot: str | None,
+        members_required: bool,
+    ) -> bool:
+        """True when every input snapshot behind a derived budget result is current."""
+        if key != self._api_key:
+            return False
+        if rows is not None:
+            export_cache = self._export_cache
+            if export_cache is None or export_cache[1] != key or export_cache[4] != export_snapshot:
+                return False
+        budgets_cache = self._budgets_cache
+        if (
+            budgets_cache is None
+            or budgets_cache[1] != key
+            or budgets_cache[3] != policies_snapshot
+        ):
+            return False
+        if members_required:
+            if members is None:
+                return False
+            members_cache = self._members_cache
+            if (
+                members_cache is None
+                or members_cache[1] != key
+                or members_cache[3] != members_snapshot
+            ):
+                return False
+        return True
 
     async def _budget_result_cached(
         self,
@@ -1172,22 +1238,26 @@ class OpenCodeProviderPlugin(Star):
         members,
         *,
         key: str,
-        fetched_at: str | None,
+        export_snapshot: str | None,
+        policies_snapshot: str,
+        members_snapshot: str | None,
+        members_required: bool,
         force: bool = False,
     ) -> dict:
         """Run the CPU-heavy budget aggregation in a worker and cache it.
 
-        The cache key covers the credential and every upstream snapshot; the
-        entry expires at the next UTC midnight or ``endsAt`` transition so day
-        rollover and expiry are never stale by more than the TTL.
+        The cache key carries the pinned credential and the *actual* snapshot
+        IDs of every input (export, policies, members) rather than the current
+        generation counters.  A worker whose inputs were superseded still
+        returns its own result to its caller but never publishes it.
         """
         today = datetime.now(timezone.utc).date().isoformat()
         cache_key = (
             key,
-            fetched_at,
-            self._budgets_gen,
-            self._members_gen,
-            members is None,
+            export_snapshot,
+            policies_snapshot,
+            members_snapshot,
+            members_required,
             today,
         )
         now = time.monotonic()
@@ -1195,15 +1265,24 @@ class OpenCodeProviderPlugin(Star):
         if not force and cache is not None and cache[0] > now and cache[1] == cache_key:
             return cache[2]
         data = await asyncio.to_thread(budgets_payload, policies, rows, members=members)
-        try:
-            boundary = budget_next_boundary(policies)
-        except Exception:  # noqa: BLE001 - caching must never break the response
-            boundary = 0.0
-        ttl = min(BUDGET_RESULT_CACHE_SECONDS, boundary)
-        if ttl > 0.5:
-            self._budget_result_cache = (time.monotonic() + ttl, cache_key, data)
-        else:
-            self._budget_result_cache = None
+        if self._budget_inputs_current(
+            key=key,
+            rows=rows,
+            export_snapshot=export_snapshot,
+            policies_snapshot=policies_snapshot,
+            members=members,
+            members_snapshot=members_snapshot,
+            members_required=members_required,
+        ):
+            try:
+                boundary = budget_next_boundary(policies)
+            except Exception:  # noqa: BLE001 - caching must never break the response
+                boundary = 0.0
+            ttl = min(BUDGET_RESULT_CACHE_SECONDS, boundary)
+            if ttl > 0.5:
+                self._budget_result_cache = (time.monotonic() + ttl, cache_key, data)
+            else:
+                self._budget_result_cache = None
         return data
 
     async def page_usage(self):
@@ -1288,7 +1367,7 @@ class OpenCodeProviderPlugin(Star):
 
         # 4) Workspace usage export (admin / service-account keys only).
         rows = None
-        export_fetched_at = None
+        export_snapshot = None
         export = {
             "available": False,
             "range": range_key,
@@ -1309,10 +1388,16 @@ class OpenCodeProviderPlugin(Star):
             warnings.append("用量导出：" + export["reason"])
         else:
             try:
-                rows, exported_at = await self._export_rows_cached(force=force, key=key)
-                export_fetched_at = exported_at
+                rows, exported_at, export_snapshot = await self._export_rows_cached(
+                    force=force, key=key
+                )
                 summary = await self._usage_summary_cached(
-                    rows, range_key, exported_at, force=force
+                    rows,
+                    range_key,
+                    exported_at,
+                    key=key,
+                    snapshot=export_snapshot,
+                    force=force,
                 )
                 export = {**summary, "available": True, "fetched_at": exported_at, "reason": None}
             except Exception as exc:  # noqa: BLE001
@@ -1339,8 +1424,11 @@ class OpenCodeProviderPlugin(Star):
             warnings.append("预算：" + budgets["reason"])
         else:
             try:
-                policies = await self._budget_policies_cached(force=force, key=key)
+                policies, policies_snapshot = await self._budget_policies_cached(
+                    force=force, key=key
+                )
                 members = None
+                members_snapshot = None
                 need_members = any(
                     isinstance(p, Mapping)
                     and isinstance(p.get("audience"), Mapping)
@@ -1353,7 +1441,9 @@ class OpenCodeProviderPlugin(Star):
                     )
                     if can_members is not False:
                         try:
-                            members = await self._members_cached(force=force, key=key)
+                            members, members_snapshot = await self._members_cached(
+                                force=force, key=key
+                            )
                         except Exception as exc:  # noqa: BLE001
                             warnings.append("成员标签：" + _friendly_error(exc))
                 data = await self._budget_result_cached(
@@ -1361,7 +1451,10 @@ class OpenCodeProviderPlugin(Star):
                     rows,
                     members,
                     key=key,
-                    fetched_at=export_fetched_at,
+                    export_snapshot=export_snapshot,
+                    policies_snapshot=policies_snapshot,
+                    members_snapshot=members_snapshot,
+                    members_required=need_members,
                     force=force,
                 )
                 budgets = {"available": True, **data, "reason": None}
