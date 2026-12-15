@@ -26,6 +26,8 @@ jobs:
         run: ruff check .
       - name: ruff format check
         run: ruff format --check .
+      - name: view script syntax
+        run: node --check views/usage/app.js
       - name: core tests
         run: python -m pytest tests/test_core.py
 

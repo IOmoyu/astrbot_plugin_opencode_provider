@@ -1,9 +1,9 @@
 name: astrbot_plugin_opencode_provider
 display_name: OpenCode 模型接入
-short_desc: 填入 OpenCode API Key，一键接入 Go / Zen 对话模型。
-desc: OpenCode Provider：通过官方 OpenCode API 在 AstrBot 原生模型提供商中接入 Go 与可选 Zen 对话模型，支持自动导入模型、逐会话 ID 与用量查询。
+short_desc: 填入 OpenCode API Key，一键接入 Go / Zen 模型，并在 WebUI 查看额度与用量。
+desc: OpenCode Provider：通过官方 OpenCode API 在 AstrBot 原生模型提供商中接入 Go 与可选 Zen 对话模型，支持自动导入模型、逐会话 ID、用量命令，以及 WebUI 额度看板（额度窗口、近 7/30 天用量、模型月额度、预算）。
 author: IOmoyu
-version: "0.2.0"
+version: "0.3.0"
 category: provider_adapter
 astrbot_version: ">=4.30,<5"
 tags:
@@ -14,3 +14,9 @@ tags:
   - 模型提供商
   - API
 repo: "https://github.com/IOmoyu/astrbot_plugin_opencode_provider"
+views:
+  - name: usage
+    target: plugin_page
+    title: OpenCode Go 额度
+    description: 查看 OpenCode Go 额度窗口、近 7/30 天用量与成本、模型月额度及预算
+    icon: views/usage/icon.svg

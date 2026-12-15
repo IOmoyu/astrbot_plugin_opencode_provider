@@ -2,6 +2,55 @@
 
 All notable changes to this plugin are documented here.
 
+## [0.3.0] - 2026-12-15
+
+### Added
+
+- **WebUI 额度看板**（AstrBot 4.30+ 独立插件页面）：`views/usage/`（`index.html` / `app.js` /
+  `style.css` / `icon.svg`）+ `metadata.yaml` 的 `views` 声明，从插件详情页或侧栏打开。
+  - **额度窗口**：5 小时 / 每周 / 每月已用百分比、重置倒计时、`已限流` 标记与状态点；
+  - **用量概览**：近 7 / 30 天请求数、输入/输出 token、估算成本、每日趋势柱状图、Top 模型；
+  - **模型月额度**：已配置 Go 模型的月额度（Go / Go Plus / Go Teams 切换）、上下文、输入/输出价，
+    以及 `免费` / `地区受限` / `训练数据` / `零数据保留` / `不支持工具` / `已停用` 标签；
+  - **预算**：按 `budget-policies` 展示受众、额度、周期、合并/每人/按模型、已用与占比、最高消耗对象、
+    备注与过期标记；无法计算时给出明确原因；
+  - **工作区信息**：`/api/v2/me` 的工作区名、Key 类型与角色；
+  - 范围/计划切换、手动刷新（绕过缓存）、60 秒自动刷新、明暗主题、响应式布局；
+    本地预览 `views/usage/index.html?mock=1`（`?mock=error` 看错误态）。
+- 插件 Web API：`GET /astrbot_plugin_opencode_provider/dashboard`（保留 `/usage` 兼容）。
+  服务端持有 API Key，按块缓存（额度 30s / 工作区·用量导出·预算 5min / 模型元数据 1h / 成员 10min）
+  并独立降级；缺少 `usage:read` / `budgets:read` 或普通成员 403 时返回原因，不向前端暴露
+  Key、原始 CSV 或上游响应体。
+- 数据来源：`/inference/go/v1/usage`、公开 `/inference/go/v1/models`（`go.monthly_usage`、
+  `training`、`zdr`、`limited_regions`）、`/console/api/v2/me`、`/console/api/v2/usage/export?range=90d`、
+  `/console/api/v2/budget-policies`、`/console/api/v2/members`。
+- `core.py` 纯函数：`usage_payload`、`parse_usage_csv`、`summarize_usage`、`go_models_payload`、
+  `account_payload` / `account_can`、`members_payload`、`budgets_payload`。
+- 测试与 CI：core 单测（CSV/汇总/Top 模型/模型元数据/账户权限/成员/预算）、host 测试
+  （路由注册与清理、缓存、范围切换、权限降级、缺 Key、`api_get` 数组响应）、桩集成冒烟、
+  Node DOM 冒烟（正常/错误态 + 范围/计划切换）；CI 增加 `node --check views/usage/app.js`。
+
+### Fixed
+
+- `api_get()` 不再要求响应必须是 JSON 对象：`GET /console/api/v2/budget-policies` 返回 JSON 数组，
+  此前会被误判为"opencode.ai 返回的目录格式异常"导致预算面板不可用；现同时兼容数组与
+  `{items: [...]}`，其它形状给出明确错误。
+- 插件禁用/卸载时从 `context.registered_web_apis` 移除自身 Web API 路由（AstrBot 不会自动清理），
+  避免旧处理器残留；热重载时同路由会由新实例替换。
+- 成员分页超过 1000 人时不再静默截断：成员标签加载失败并降级（标签受众预算显示原因，其它预算照常）。
+
+### Changed
+
+- 版本号定为 `0.3.0`；`metadata.yaml` 更新描述与视图说明；README / SECURITY 补充数据来源、
+  权限矩阵、缓存、预算口径与边界。
+- 预算口径与降级在页面/文档中明确：已用金额按用量导出 `cost_usd` 聚合（Go 订阅内用量按官方
+  计费口径可能记为 $0，预算主要约束余额/按量消费）；每日预算按今日汇总近似；标签受众需
+  `members:read`；按模型选择器只按模型 ID 匹配（导出不含连接维度）；供应商/价格条件选择器暂不估算。
+- 看板不展示公开 API 不可得项：单模型"预计可调用次数"、余额/发票、订阅计划等级；页面注记并
+  提供 OpenCode Console 入口。
+- 依据 AstrBot 插件规范复核：数据仍保存在 `data/plugin_data/<plugin>`、仅用 httpx、错误处理
+  不崩溃、`secret` 遮罩提示、视图资源本地化无 CDN、发布 ZIP < 16MB。
+
 ## [0.2.0] - 2026-12-10
 
 审计修复版本。行为变更：Go 的 `x-opencode-session` 改为加盐哈希，升级后每个会话的标识会变化一次（仅影响 OpenCode 侧路由/缓存优化，不影响计费）。

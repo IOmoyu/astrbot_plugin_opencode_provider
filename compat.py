@@ -31,6 +31,17 @@ except Exception as exc:  # pragma: no cover - depends on the host installation
         "请升级 AstrBot 4.x 或更新本插件",
     ) from exc
 
+try:
+    from astrbot.api.web import error_response, json_response, request
+
+    WEB_API_AVAILABLE = True
+except Exception:  # pragma: no cover - older 4.x without plugin Web API
+    error_response = None
+    json_response = None
+    request = None
+    WEB_API_AVAILABLE = False
+
+
 #: ProviderManager members the plugin drives.  Probed at plugin start-up.
 REQUIRED_MANAGER_ATTRS = (
     "acm",
@@ -57,6 +68,25 @@ def missing_host_api(manager: object) -> list[str]:
     elif not callable(getattr(conf, "save_config", None)):
         missing.append("ProviderManager.acm.default_conf.save_config")
     return missing
+
+
+def unregister_web_apis(context, routes) -> int:
+    """Remove this plugin's routes from the host registry.
+
+    AstrBot replaces same-route entries on re-registration, but does not drop
+    routes when a plugin is disabled/uninstalled; removing them here prevents a
+    stale bound handler from staying reachable.  Safe on hosts without the
+    attribute.
+    """
+    apis = getattr(context, "registered_web_apis", None)
+    if not isinstance(apis, list):
+        return 0
+    wanted = set(routes)
+    before = len(apis)
+    apis[:] = [
+        api for api in apis if not (isinstance(api, tuple) and len(api) >= 1 and api[0] in wanted)
+    ]
+    return before - len(apis)
 
 
 def adapter_meta(adapter: str):

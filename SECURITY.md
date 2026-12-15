@@ -33,6 +33,34 @@ We aim to acknowledge reports within 7 days.
   potentially guessable conversation id would allow offline re-identification.
 - The plugin does not spawn processes, does not `eval`/`exec`, and does not
   read environment variables or files outside its own data directory.
+- The optional WebUI quota page calls authenticated plugin Web APIs
+  (`/usage`, `/dashboard`). Server-side it may read the Go usage windows, public
+  Go model metadata, `/api/v2/me`, the workspace usage export CSV (90 days:
+  requests/tokens/costs, aggregated into totals/top models/daily series) and
+  budget policies/member tags when the configured key has the matching scopes.
+  The API key, raw CSV and raw upstream bodies are never exposed to the browser;
+  only aggregated numbers, model metadata and reasons for unavailable sections
+  are returned. Responses are cached (30 s quota, 5 min workspace/export/budget,
+  1 h model metadata, 10 min members) and the page ships no third-party scripts
+  or CDN assets.
+- The dashboard honours the OpenCode key's scopes: without `usage:read` /
+  `budgets:read` (or when the key belongs to a regular workspace member) those
+  sections are skipped and report the reason instead of attempting privileged
+  calls. Tag-audience budgets additionally require `members:read`; membership
+  pagination is capped at 1000 members, beyond which tag-based budget spend is
+  skipped with a reason instead of being silently truncated.
+- The page is reachable by any logged-in AstrBot Dashboard user and shows
+  workspace-aggregated usage, budget progress and member display names from the
+  usage export; it never exposes per-request prompts, the API key, raw CSV or
+  raw upstream bodies. Deployments with multiple Dashboard users should restrict
+  Dashboard access accordingly.
+- The plugin's Web API routes (`/usage`, `/dashboard`) are removed from
+  `context.registered_web_apis` when the plugin terminates (disable/uninstall);
+  hot reload replaces them with the new instance's handlers.
+- Budget spend is an approximation derived from the usage export's `cost_usd`
+  (UTC day/month rollups): Go subscription usage may be reported at $0, daily
+  budgets are approximated from today's totals, `models` selectors match by
+  model ID only, and selectors with vendor/price filters are not estimated.
 
 ## Known limitations
 

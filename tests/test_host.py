@@ -9,9 +9,11 @@ import asyncio
 import copy
 import json
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import astrbot_plugin_opencode_provider.main as plugin_main
 import httpx
 from astrbot.core import astrbot_config
 from astrbot.core.provider.manager import ProviderManager
@@ -21,12 +23,31 @@ from astrbot.dashboard.services.config_service import ProviderConfigService
 from astrbot_plugin_opencode_provider.core import (
     ADAPTER,
     BASES,
+    CONSOLE_BUDGET_POLICIES,
+    CONSOLE_ME,
+    CONSOLE_MEMBERS,
+    GO_MODELS,
+    PLUGIN_NAME,
     SOURCE_IDS,
+    USAGE,
     USER_AGENT,
     make_config,
+    make_source,
+    native_model,
 )
-from astrbot_plugin_opencode_provider.main import OpenCodeProvider, OpenCodeProviderPlugin
-from astrbot_plugin_opencode_provider.tests.test_core import CATALOG
+from astrbot_plugin_opencode_provider.main import (
+    OpenCodeHTTPError,
+    OpenCodeProvider,
+    OpenCodeProviderPlugin,
+)
+from astrbot_plugin_opencode_provider.tests.test_core import (
+    ACCOUNT_FIXTURE,
+    BUDGETS_FIXTURE,
+    CATALOG,
+    GO_MODELS_FIXTURE,
+    MEMBERS_FIXTURE,
+    USAGE_FIXTURE,
+)
 
 
 def _completion_response(request: httpx.Request) -> httpx.Response:
@@ -79,7 +100,18 @@ def _make_context(manager, *, hot=True):
 
 def _make_plugin(manager, conf, *, hot=True):
     context = _make_context(manager, hot=hot)
-    return OpenCodeProviderPlugin(context, conf), context
+    context.registered_web_apis = []
+
+    def register(route, handler, methods, desc):
+        for idx, api in enumerate(context.registered_web_apis):
+            if api[0] == route and api[2] == methods:
+                context.registered_web_apis[idx] = (route, handler, methods, desc)
+                return
+        context.registered_web_apis.append((route, handler, methods, desc))
+
+    context.register_web_api = register
+    stats = {"routes": context.registered_web_apis}
+    return OpenCodeProviderPlugin(context, conf), context, stats
 
 
 BASE_CONF = {
@@ -128,7 +160,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         astrbot_config["provider_sources"][:] = []
         manager.providers_config = astrbot_config["provider"]
         conf = dict(BASE_CONF, enable_zen=True, zen_models=["glm-5.3"])
-        plugin, context = _make_plugin(manager, conf)
+        plugin, context, _ = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -193,7 +225,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         manager = _make_manager()
         self._reset()
         conf = dict(BASE_CONF, enable_zen=True, zen_models=["glm-5.3"])
-        plugin, context = _make_plugin(manager, conf)
+        plugin, context, _ = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -224,7 +256,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         manager = _make_manager()
         self._reset()
         conf = dict(BASE_CONF, enable_zen=False)
-        plugin, context = _make_plugin(manager, conf)
+        plugin, context, _ = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -251,7 +283,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         manager = _make_manager()
         self._reset()
         conf = dict(BASE_CONF, enable_zen=False)
-        plugin, _ = _make_plugin(manager, conf)
+        plugin, _, _ = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -293,7 +325,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         manager = _make_manager()
         self._reset()
         conf = dict(BASE_CONF, enable_zen=False)
-        plugin, context = _make_plugin(manager, conf)
+        plugin, context, _ = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -343,7 +375,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         manager = _make_manager()
         self._reset()
         conf = dict(BASE_CONF, enable_zen=False)
-        plugin, context = _make_plugin(manager, conf)
+        plugin, context, _ = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -403,7 +435,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(astrbot_config=astrbot_config, provider_manager=manager)
         )
         conf = dict(BASE_CONF, enable_zen=False)
-        plugin, context = _make_plugin(manager, conf)
+        plugin, context, _ = _make_plugin(manager, conf)
         plugin._state_file.unlink(missing_ok=True)
 
         async def get(url, _key):
@@ -469,7 +501,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         manager = _make_manager()
         self._reset()
         conf = dict(BASE_CONF, enable_zen=False)
-        plugin, _ = _make_plugin(manager, conf)
+        plugin, _, _ = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -500,7 +532,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         manager = _make_manager()
         self._reset()
         conf = dict(BASE_CONF, enable_zen=False)
-        plugin, context = _make_plugin(manager, conf)
+        plugin, context, _ = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -536,7 +568,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         manager = _make_manager()
         self._reset()
         conf = dict(BASE_CONF, enable_zen=False)
-        plugin, _ = _make_plugin(manager, conf)
+        plugin, _, _ = _make_plugin(manager, conf)
 
         async def get(url):
             return CATALOG
@@ -581,10 +613,301 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(valid.headers["user-agent"], USER_AGENT)
             await plugin.terminate()
 
+    async def test_usage_page_api(self):
+        manager = _make_manager()
+        self._reset()
+        conf = dict(BASE_CONF, enable_zen=False)
+        plugin, _, stats = _make_plugin(manager, conf)
+
+        self.assertEqual(len(stats["routes"]), 2)
+        route, handler, methods, _desc = stats["routes"][0]
+        self.assertEqual(route, f"/{PLUGIN_NAME}/usage")
+        self.assertEqual(methods, ["GET"])
+        self.assertEqual(handler.__self__, plugin)
+        dash_route, dash_handler, dash_methods, _dash_desc = stats["routes"][1]
+        self.assertEqual(dash_route, f"/{PLUGIN_NAME}/dashboard")
+        self.assertEqual(dash_methods, ["GET"])
+        self.assertEqual(dash_handler.__self__, plugin)
+
+        calls = []
+
+        async def usage_get(url):
+            calls.append(url)
+            return USAGE_FIXTURE
+
+        plugin._get = usage_get
+        plugin._usage_cache = None
+
+        response = await plugin.page_usage()
+        self.assertEqual(response.status_code, 200)
+        body = json.loads(response.body)
+        self.assertTrue(body["usable"])
+        self.assertEqual([w["key"] for w in body["windows"]], ["rolling", "weekly", "monthly"])
+        self.assertEqual(body["windows"][0]["label"], "5 小时")
+        self.assertEqual(body["windows"][0]["percent"], 37)
+        self.assertTrue(body["windows"][2]["rate_limited"])
+        self.assertFalse(body["cached"])
+        self.assertTrue(body["fetched_at"].endswith("Z"))
+        self.assertEqual(calls, [USAGE])
+        self.assertNotIn("mock-not-a-real-token", response.body.decode("utf-8"))
+
+        # Second call within the TTL is served from cache.
+        cached = await plugin.page_usage()
+        cached_body = json.loads(cached.body)
+        self.assertTrue(cached_body["cached"])
+        self.assertEqual(len(calls), 1)
+
+        # Missing key and upstream errors produce friendly JSON errors.
+        no_key = OpenCodeProviderPlugin(
+            SimpleNamespace(provider_manager=manager), dict(conf, api_key="")
+        )
+        missing = await no_key.page_usage()
+        self.assertEqual(missing.status_code, 400)
+        self.assertIn("API Key", json.loads(missing.body)["message"])
+
+        async def upstream_down(url):
+            raise OpenCodeHTTPError(429)
+
+        plugin._get = upstream_down
+        plugin._usage_cache = None
+        failed = await plugin.page_usage()
+        self.assertEqual(failed.status_code, 502)
+        self.assertIn("请求过于频繁", json.loads(failed.body)["message"])
+        await plugin.terminate()
+        self.assertEqual(stats["routes"], [])
+
+    @staticmethod
+    def _usage_csv_for_today() -> str:
+        today = datetime.now(timezone.utc).date()
+        yday = (today - timedelta(days=1)).isoformat()
+        tday = today.isoformat()
+        header = (
+            "day,user_type,user_id,user_name,provider,model,requests,input_tokens,"
+            "output_tokens,cache_read_tokens,cache_write_5m_tokens,"
+            "cache_write_1h_tokens,cost_micro_cents,cost_usd"
+        )
+        rows = [
+            f"{yday},member,user_a,Ada,opencode-go,deepseek-v4.1-flash,10,1000,200,500,0,0,150000000,1.50",
+            f"{tday},member,user_a,Ada,opencode,claude-haiku-5-5,5,400,100,0,0,0,100000000,1.00",
+            f"{tday},service_account,svc1,CI,opencode-go,gpt-6-luna,2,200,50,0,0,0,50000000,0.50",
+        ]
+        return "\r\n".join([header, *rows]) + "\r\n"
+
+    async def test_dashboard_api(self):
+        manager = _make_manager()
+        self._reset()
+        # Seed the Go source/model rows the dashboard reads its configured models
+        # from (the plugin does not need to be initialized just to render them).
+        astrbot_config["provider_sources"][:] = [make_source("go")]
+        astrbot_config["provider"][:] = [
+            native_model("go", "deepseek-v4.1-flash"),
+            native_model("go", "beam-contributor", enable=False),
+        ]
+        conf = dict(BASE_CONF, enable_zen=False)
+        plugin, _, stats = _make_plugin(manager, conf)
+        self.assertEqual(
+            [r[0] for r in stats["routes"]],
+            [
+                f"/{PLUGIN_NAME}/usage",
+                f"/{PLUGIN_NAME}/dashboard",
+            ],
+        )
+
+        account = copy.deepcopy(ACCOUNT_FIXTURE)
+        account["scopes"] = ["usage:read", "budgets:read", "members:read", "models:read"]
+        api_calls: list[str] = []
+        csv_calls: list[str] = []
+        usage_calls: list[str] = []
+
+        async def fake_api_get(url, key=None):
+            api_calls.append(url)
+            if url == CONSOLE_ME:
+                return account
+            if url == GO_MODELS:
+                return GO_MODELS_FIXTURE
+            if url == CONSOLE_BUDGET_POLICIES:
+                return BUDGETS_FIXTURE
+            if url.startswith(CONSOLE_MEMBERS):
+                return MEMBERS_FIXTURE
+            raise AssertionError(f"unexpected api_get url: {url}")
+
+        async def fake_csv(url, key):
+            csv_calls.append(url)
+            return self._usage_csv_for_today()
+
+        async def usage_get(url):
+            usage_calls.append(url)
+            return USAGE_FIXTURE
+
+        plugin._get = usage_get
+        plugin._usage_cache = None
+        query: dict = {}
+        with (
+            patch.object(plugin_main, "api_get", fake_api_get),
+            patch.object(plugin_main, "api_get_csv", fake_csv),
+            patch.object(plugin_main, "request", SimpleNamespace(query=query)),
+        ):
+            response = await plugin.page_dashboard()
+            self.assertEqual(response.status_code, 200)
+            body = json.loads(response.body)
+
+            self.assertEqual(body["range"], "7d")
+            self.assertEqual(
+                [w["key"] for w in body["usage"]["windows"]], ["rolling", "weekly", "monthly"]
+            )
+            self.assertEqual(body["account"]["workspace"]["name"], "Acme Inc.")
+            self.assertTrue(body["account"]["available"])
+            self.assertTrue(body["models"]["available"])
+            self.assertEqual(
+                [m["id"] for m in body["models"]["items"]],
+                ["deepseek-v4.1-flash", "beam-contributor"],
+            )
+            self.assertEqual(body["models"]["items"][0]["monthly_usage"]["go"], 100.0)
+            self.assertTrue(body["models"]["items"][1]["free"])
+
+            export = body["usage_export"]
+            self.assertTrue(export["available"])
+            self.assertEqual(export["totals"]["requests"], 17)
+            self.assertAlmostEqual(export["totals"]["cost_usd"], 3.0)
+            self.assertEqual(len(export["days"]), 7)
+            self.assertEqual(export["top_models"][0]["model"], "deepseek-v4.1-flash")
+            self.assertAlmostEqual(export["top_models"][0]["share"], 0.5)
+            self.assertIn("range=90d", csv_calls[0])
+
+            budgets = body["budgets"]
+            self.assertTrue(budgets["available"])
+            self.assertEqual(budgets["count"], 4)
+            self.assertAlmostEqual(budgets["month_spend"], 3.0)
+            workspace_rule = budgets["policies"][0]["rules"][0]
+            self.assertAlmostEqual(workspace_rule["spent"], 3.0)
+            tags_rule = budgets["policies"][1]["rules"][0]
+            self.assertEqual(
+                tags_rule["audience"]
+                if "audience" in tags_rule
+                else budgets["policies"][1]["audience"]["label"],
+                "标签：platform",
+            )
+            self.assertAlmostEqual(tags_rule["spent"], 2.5)
+            self.assertEqual(tags_rule["worst"]["name"], "Ada")
+            sa_rule = budgets["policies"][2]["rules"][0]
+            self.assertAlmostEqual(sa_rule["spent"], 0.5)
+            self.assertIsNone(budgets["policies"][3]["rules"][0]["spent"])
+            self.assertEqual(body["warnings"], [])
+
+            # Second call: everything served from caches.
+            before = (len(api_calls), len(csv_calls), len(usage_calls))
+            again = json.loads((await plugin.page_dashboard()).body)
+            self.assertEqual((len(api_calls), len(csv_calls), len(usage_calls)), before)
+            self.assertTrue(again["usage"]["cached"])
+
+            # Range switch reuses the cached 90d export; refresh=1 bypasses caches.
+            query["range"] = "30d"
+            thirty = json.loads((await plugin.page_dashboard()).body)
+            self.assertEqual(thirty["usage_export"]["range"], "30d")
+            self.assertEqual(len(thirty["usage_export"]["days"]), 30)
+            self.assertEqual(len(csv_calls), before[1])
+
+            query["refresh"] = "1"
+            await plugin.page_dashboard()
+            self.assertGreater(len(api_calls), before[0])
+            self.assertGreater(len(csv_calls), before[1])
+            await plugin.terminate()
+            self.assertEqual(stats["routes"], [])
+
+    async def test_dashboard_degrades_without_read_scopes(self):
+        manager = _make_manager()
+        self._reset()
+        conf = dict(BASE_CONF, enable_zen=False)
+        plugin, _, stats = _make_plugin(manager, conf)
+
+        account = copy.deepcopy(ACCOUNT_FIXTURE)
+        account["scopes"] = []
+        account["permissions"] = "restricted"
+        api_calls: list[str] = []
+
+        async def fake_api_get(url, key=None):
+            api_calls.append(url)
+            if url == CONSOLE_ME:
+                return account
+            if url == GO_MODELS:
+                return GO_MODELS_FIXTURE
+            raise AssertionError(f"should not request {url}")
+
+        async def usage_get(url):
+            return USAGE_FIXTURE
+
+        plugin._get = usage_get
+        plugin._usage_cache = None
+        with (
+            patch.object(plugin_main, "api_get", fake_api_get),
+            patch.object(plugin_main, "api_get_csv", side_effect=AssertionError("no export")),
+            patch.object(plugin_main, "request", SimpleNamespace(query={})),
+        ):
+            body = json.loads((await plugin.page_dashboard()).body)
+        self.assertTrue(body["usage"]["usable"])
+        self.assertFalse(body["usage_export"]["available"])
+        self.assertIn("usage:read", body["usage_export"]["reason"])
+        self.assertFalse(body["budgets"]["available"])
+        self.assertIn("budgets:read", body["budgets"]["reason"])
+        self.assertEqual(api_calls, [CONSOLE_ME, GO_MODELS])
+        self.assertTrue(any("usage:read" in w for w in body["warnings"]))
+        await plugin.terminate()
+        self.assertEqual(stats["routes"], [])
+
+    async def test_dashboard_requires_api_key(self):
+        manager = _make_manager()
+        self._reset()
+        plugin, _, stats = _make_plugin(manager, dict(BASE_CONF, api_key="", enable_zen=False))
+        self.assertEqual(
+            [r[0] for r in stats["routes"]], [f"/{PLUGIN_NAME}/usage", f"/{PLUGIN_NAME}/dashboard"]
+        )
+        response = await plugin.page_dashboard()
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("API Key", json.loads(response.body)["message"])
+        await plugin.terminate()
+        self.assertEqual(stats["routes"], [])
+
+    async def test_api_get_accepts_json_arrays(self):
+        class FakeResponse:
+            def __init__(self, payload):
+                self.status_code = 200
+                self.headers = {}
+                self._payload = payload
+                self.content = json.dumps(payload).encode()
+
+            def json(self):
+                return self._payload
+
+        class FakeClient:
+            payload = [{"id": "policy_1", "rules": []}]
+
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def get(self, url, headers=None):
+                return FakeResponse(self.payload)
+
+        with patch.object(plugin_main.httpx, "AsyncClient", FakeClient):
+            payload = await plugin_main.api_get(
+                "https://opencode.ai/console/api/v2/budget-policies", "k"
+            )
+        self.assertEqual(payload, [{"id": "policy_1", "rules": []}])
+
+        FakeClient.payload = {"ok": True}
+        with patch.object(plugin_main.httpx, "AsyncClient", FakeClient):
+            payload = await plugin_main.api_get("https://opencode.ai/console/api/v2/me", "k")
+        self.assertEqual(payload, {"ok": True})
+
     async def test_group_chat_commands_hide_account_details(self):
         manager = _make_manager()
         self._reset()
-        plugin, _ = _make_plugin(manager, dict(BASE_CONF, enable_zen=False))
+        plugin, _, _ = _make_plugin(manager, dict(BASE_CONF, enable_zen=False))
         group_event = _FakeEvent("123456")
         replies = [reply async for reply in plugin.setup(group_event)]
         self.assertEqual(len(replies), 1)

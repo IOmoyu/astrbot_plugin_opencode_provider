@@ -6,7 +6,11 @@ import asyncio
 import contextlib
 import json
 import secrets
+import time
 import uuid
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from urllib.parse import quote
 
 import httpx
 from astrbot.api import AstrBotConfig, logger
@@ -14,31 +18,51 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools
 
 from .compat import (
+    WEB_API_AVAILABLE,
     ProviderOpenAIOfficial,
     adapter_meta,
+    error_response,
+    json_response,
     missing_host_api,
     register_provider_adapter,
+    request,
     unregister_adapter,
+    unregister_web_apis,
 )
 from .core import (
     ADAPTER,
     BASES,
     CATALOG,
+    CONSOLE_BUDGET_POLICIES,
+    CONSOLE_ME,
+    CONSOLE_MEMBERS,
+    CONSOLE_USAGE_EXPORT,
+    GO_MODELS,
     MODEL_ID,
+    PLUGIN_NAME,
     SALT_BYTES,
     SOURCE_IDS,
     STATE_VERSION,
     USAGE,
+    USAGE_RANGE_DAYS,
     USER_AGENT,
+    account_can,
+    account_payload,
     available_models,
+    budgets_payload,
+    go_models_payload,
     linked_model,
     make_source,
+    members_payload,
     native_model,
     owned,
+    parse_usage_csv,
     runtime_plan,
     selection_report,
     session_id,
     source_owned,
+    summarize_usage,
+    usage_payload,
     usage_text,
 )
 
@@ -48,6 +72,49 @@ STARTUP_SYNC_TIMEOUT = 8.0
 REQUEST_TIMEOUT = 20.0
 #: Refuse to parse absurdly large upstream responses.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+#: Cache lifetime for the WebUI usage dashboard endpoint (seconds).
+USAGE_CACHE_SECONDS = 30.0
+#: Cache lifetimes for the other dashboard sections.
+ACCOUNT_CACHE_SECONDS = 300.0
+MODELS_CACHE_SECONDS = 3600.0
+EXPORT_CACHE_SECONDS = 300.0
+BUDGET_CACHE_SECONDS = 300.0
+MEMBERS_CACHE_SECONDS = 600.0
+#: Refuse absurdly large usage-export CSV files.
+MAX_CSV_BYTES = 16 * 1024 * 1024
+#: Plugin Web API routes registered by this plugin.
+WEB_ROUTES = (
+    f"/{PLUGIN_NAME}/usage",
+    f"/{PLUGIN_NAME}/dashboard",
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+async def api_get_csv(url, key):
+    """GET a CSV document (Console usage export) with the same origin policy."""
+    async with httpx.AsyncClient(
+        timeout=REQUEST_TIMEOUT,
+        follow_redirects=False,
+    ) as client:
+        response = await client.get(
+            url,
+            headers={
+                "Authorization": "Bearer " + key,
+                "User-Agent": USER_AGENT,
+                "Accept": "text/csv",
+            },
+        )
+    if response.status_code != 200:
+        raise OpenCodeHTTPError(
+            response.status_code,
+            retry_after=response.headers.get("Retry-After"),
+        )
+    if len(response.content) > MAX_CSV_BYTES:
+        raise ValueError("用量导出文件过大，已拒绝解析")
+    return response.text
 
 
 class OpenCodeHTTPError(RuntimeError):
@@ -69,6 +136,8 @@ def _redact(text: str, key: str) -> str:
 def _friendly_error(exc: BaseException) -> str:
     """Translate technical failures into actionable, secret-free messages."""
     if isinstance(exc, OpenCodeHTTPError):
+        if exc.status == 429 and exc.retry_after:
+            return f"请求过于频繁，请 {exc.retry_after} 秒后重试"
         return {
             401: "API Key 无效或已吊销，请在插件配置中更新",
             403: "当前账户无权使用该计划，请检查订阅或 Key 权限",
@@ -88,25 +157,43 @@ def _friendly_error(exc: BaseException) -> str:
     return f"操作失败（{type(exc).__name__}）"
 
 
-async def api_get(url, key):
-    """GET a JSON document from the fixed OpenCode origin.
+def _export_error(exc: BaseException) -> str:
+    if isinstance(exc, OpenCodeHTTPError):
+        mapping = {
+            400: "导出参数无效",
+            401: "API Key 无效或已吊销，请在插件配置中更新",
+            403: "当前 Key 没有用量导出权限（需 Usage › Read，且为所有者/管理员或服务账号）",
+            429: "Console API 请求过于频繁，请稍后重试",
+            503: "Console 日汇总尚未就绪，请稍后重试",
+        }
+        if exc.status in mapping:
+            return mapping[exc.status]
+    return _friendly_error(exc)
+
+
+def _budgets_error(exc: BaseException) -> str:
+    if isinstance(exc, OpenCodeHTTPError) and exc.status == 403:
+        return "当前 Key 没有预算读取权限（需 Budgets › Read，且为所有者/管理员或服务账号）"
+    return _friendly_error(exc)
+
+
+async def api_get(url, key=None):
+    """GET a JSON document/value from the fixed OpenCode origin.
 
     Proxy behaviour is inherited from AstrBot (process environment variables and
     provider/model-level overrides); the auxiliary request only pins the origin,
     refuses redirects and caps the response size, so the API key cannot be
-    redirected to an unexpected host.
+    redirected to an unexpected host.  ``key`` may be omitted for public
+    catalog endpoints.
     """
+    headers = {"User-Agent": USER_AGENT}
+    if key:
+        headers["Authorization"] = "Bearer " + key
     async with httpx.AsyncClient(
         timeout=REQUEST_TIMEOUT,
         follow_redirects=False,
     ) as client:
-        response = await client.get(
-            url,
-            headers={
-                "Authorization": "Bearer " + key,
-                "User-Agent": USER_AGENT,
-            },
-        )
+        response = await client.get(url, headers=headers)
     if response.status_code != 200:
         raise OpenCodeHTTPError(
             response.status_code,
@@ -115,12 +202,9 @@ async def api_get(url, key):
     if len(response.content) > MAX_RESPONSE_BYTES:
         raise ValueError("opencode.ai 响应体过大，已拒绝解析")
     try:
-        payload = response.json()
+        return response.json()
     except ValueError as exc:
         raise ValueError("opencode.ai 返回的不是 JSON，可能被网关或代理拦截") from exc
-    if not isinstance(payload, dict):
-        raise ValueError("opencode.ai 返回的目录格式异常")
-    return payload
 
 
 class OpenCodeProvider(ProviderOpenAIOfficial):
@@ -206,14 +290,19 @@ class OpenCodeProviderPlugin(Star):
         self._lock = asyncio.Lock()
         self._registered = False
         self._status = "等待配置 API Key"
-        self._state_file = (
-            StarTools.get_data_dir("astrbot_plugin_opencode_provider") / "native-models.json"
-        )
+        self._state_file = StarTools.get_data_dir(PLUGIN_NAME) / "native-models.json"
         self._state: dict = {}
         self._state_dirty = False
         self._refresh_task: asyncio.Task | None = None
         self._compat_missing: list[str] = []
         self._pending_startup_sync = False
+        self._usage_cache: tuple[float, str, dict] | None = None
+        self._account_cache: tuple[float, str, dict] | None = None
+        self._models_cache: tuple[float, dict] | None = None
+        self._export_cache: tuple[float, str, list, str] | None = None
+        self._budgets_cache: tuple[float, str, list] | None = None
+        self._members_cache: tuple[float, str, dict] | None = None
+        self._register_usage_page(context)
 
     # ------------------------------------------------------------------ config
     @property
@@ -640,6 +729,12 @@ class OpenCodeProviderPlugin(Star):
             allowed = {p: set(available_models(catalog, p, allow_free=allow_free)) for p in enabled}
             state = self._read_state()
             salt = self._ensure_salt(state)
+            self._usage_cache = None
+            self._account_cache = None
+            self._models_cache = None
+            self._export_cache = None
+            self._budgets_cache = None
+            self._members_cache = None
             self._publish_runtime(
                 api_key=api_key,
                 enabled=enabled,
@@ -793,6 +888,305 @@ class OpenCodeProviderPlugin(Star):
         self._snapshot(state, plan, source)
         return loaded, False, errors
 
+    # ------------------------------------------------------------ WebUI page
+    def _register_usage_page(self, context) -> None:
+        """Expose the quota dashboard through AstrBot's plugin Web API."""
+        register = getattr(context, "register_web_api", None)
+        if not WEB_API_AVAILABLE or not callable(register):
+            return
+        try:
+            register(WEB_ROUTES[0], self.page_usage, ["GET"], "OpenCode Go usage windows")
+            register(
+                WEB_ROUTES[1],
+                self.page_dashboard,
+                ["GET"],
+                "OpenCode Go dashboard data",
+            )
+        except Exception as exc:  # noqa: BLE001 - the page is optional
+            logger.warning(
+                "OpenCode Provider: could not register usage page API (%s)",
+                type(exc).__name__,
+            )
+
+    def _query(self, name: str, default: str = "") -> str:
+        try:
+            value = request.query.get(name, default)
+        except Exception:  # noqa: BLE001 - outside a request context
+            return default
+        return value if isinstance(value, str) else default
+
+    async def _usage_windows_cached(self, *, force: bool = False) -> dict:
+        now = time.monotonic()
+        cache = self._usage_cache
+        if (
+            not force
+            and cache is not None
+            and cache[1] == self._api_key
+            and now - cache[0] < USAGE_CACHE_SECONDS
+        ):
+            payload = dict(cache[2])
+            payload["cached"] = True
+            return payload
+        raw = await self._get(USAGE)
+        windows = usage_payload(raw)
+        payload = {
+            **windows,
+            "fetched_at": _utc_now_iso(),
+            "cache_seconds": int(USAGE_CACHE_SECONDS),
+            "cached": False,
+        }
+        self._usage_cache = (now, self._api_key, payload)
+        return payload
+
+    async def _account_cached(self, *, force: bool = False) -> dict:
+        now = time.monotonic()
+        cache = self._account_cache
+        if (
+            not force
+            and cache is not None
+            and cache[1] == self._api_key
+            and now - cache[0] < ACCOUNT_CACHE_SECONDS
+        ):
+            return cache[2]
+        data = account_payload(await api_get(CONSOLE_ME, self._api_key))
+        self._account_cache = (now, self._api_key, data)
+        return data
+
+    def _configured_go_rows(self) -> list[dict]:
+        source = self._source("go")
+        if not source_owned(source):
+            return []
+        return [
+            {"model": p.get("model"), "enable": bool(p.get("enable", True))}
+            for p in self._models(source)
+            if isinstance(p, Mapping)
+        ]
+
+    async def _go_models_cached(self, *, force: bool = False) -> dict:
+        now = time.monotonic()
+        cache = self._models_cache
+        if not force and cache is not None and now - cache[0] < MODELS_CACHE_SECONDS:
+            return cache[1]
+        raw = await api_get(GO_MODELS)
+        data = go_models_payload(raw, self._configured_go_rows())
+        self._models_cache = (now, data)
+        return data
+
+    async def _export_rows_cached(self, *, force: bool = False) -> tuple[list, str]:
+        now = time.monotonic()
+        cache = self._export_cache
+        if (
+            not force
+            and cache is not None
+            and cache[1] == self._api_key
+            and now - cache[0] < EXPORT_CACHE_SECONDS
+        ):
+            return cache[2], cache[3]
+        text = await api_get_csv(f"{CONSOLE_USAGE_EXPORT}?range=90d", self._api_key)
+        rows = parse_usage_csv(text)
+        fetched_at = _utc_now_iso()
+        self._export_cache = (now, self._api_key, rows, fetched_at)
+        return rows, fetched_at
+
+    async def _budget_policies_cached(self, *, force: bool = False) -> list:
+        now = time.monotonic()
+        cache = self._budgets_cache
+        if (
+            not force
+            and cache is not None
+            and cache[1] == self._api_key
+            and now - cache[0] < BUDGET_CACHE_SECONDS
+        ):
+            return cache[2]
+        raw = await api_get(CONSOLE_BUDGET_POLICIES, self._api_key)
+        if isinstance(raw, list):
+            policies = raw
+        elif isinstance(raw, Mapping) and isinstance(raw.get("items"), list):
+            policies = raw["items"]
+        else:
+            raise ValueError("预算接口返回的数据格式异常")
+        self._budgets_cache = (now, self._api_key, policies)
+        return policies
+
+    async def _members_cached(self, *, force: bool = False) -> dict:
+        now = time.monotonic()
+        cache = self._members_cache
+        if (
+            not force
+            and cache is not None
+            and cache[1] == self._api_key
+            and now - cache[0] < MEMBERS_CACHE_SECONDS
+        ):
+            return cache[2]
+        members: dict = {}
+        cursor = None
+        for _ in range(10):
+            url = f"{CONSOLE_MEMBERS}?limit=100"
+            if cursor:
+                url += f"&cursor={quote(cursor, safe='')}"
+            page = await api_get(url, self._api_key)
+            members.update(members_payload(page))
+            cursor = page.get("next_cursor") if isinstance(page, Mapping) else None
+            if not isinstance(cursor, str) or not cursor:
+                break
+        else:
+            if isinstance(cursor, str) and cursor:
+                raise ValueError("成员数量超过分页上限（1000），无法完整计算标签分组预算")
+        self._members_cache = (now, self._api_key, members)
+        return members
+
+    async def page_usage(self):
+        """Return normalized quota windows for the WebUI dashboard.
+
+        Only percentages, status and reset timestamps leave this endpoint; the
+        API key and raw upstream body are never returned.
+        """
+        if not WEB_API_AVAILABLE:
+            return None
+        if not self._api_key:
+            return error_response("请先在插件配置填写 OpenCode API Key")
+        try:
+            payload = await self._usage_windows_cached()
+        except Exception as exc:  # noqa: BLE001 - surface a friendly error
+            logger.debug(
+                "OpenCode Provider: usage query failed: %s",
+                _redact(str(exc), self._api_key),
+            )
+            return error_response("用量查询失败：" + _friendly_error(exc), status_code=502)
+        return json_response(payload)
+
+    async def page_dashboard(self):
+        """Aggregate OpenCode Go quota, workspace, models, usage and budgets."""
+        if not WEB_API_AVAILABLE:
+            return None
+        if not self._api_key:
+            return error_response("请先在插件配置填写 OpenCode API Key")
+        range_key = self._query("range", "7d")
+        if range_key not in USAGE_RANGE_DAYS:
+            range_key = "7d"
+        force = self._query("refresh", "0").lower() in ("1", "true", "yes")
+        warnings: list[str] = []
+
+        # 1) Go quota windows (required for the primary cards).
+        try:
+            usage = await self._usage_windows_cached(force=force)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "OpenCode Provider: usage query failed: %s", _redact(str(exc), self._api_key)
+            )
+            usage = {"windows": [], "usable": False, "reason": _friendly_error(exc)}
+            warnings.append("额度窗口：" + usage["reason"])
+
+        # 2) Workspace / credential (optional header + permission hints).
+        try:
+            account = {**await self._account_cached(force=force), "available": True, "reason": None}
+        except Exception as exc:  # noqa: BLE001
+            account = {"available": False, "reason": _friendly_error(exc)}
+            warnings.append("工作区信息：" + account["reason"])
+
+        # 3) Go model metadata (public catalog, no key needed).
+        try:
+            meta = await self._go_models_cached(force=force)
+            if self.config.get("enable_go", True) or meta["items"]:
+                models = {**meta, "available": True, "reason": None}
+            else:
+                models = {**meta, "available": False, "reason": "未启用 Go 计划"}
+        except Exception as exc:  # noqa: BLE001
+            models = {
+                "available": False,
+                "items": [],
+                "enabled": 0,
+                "catalog_total": 0,
+                "free_total": 0,
+                "reason": _friendly_error(exc),
+            }
+            warnings.append("Go 模型元数据：" + models["reason"])
+
+        # 4) Workspace usage export (admin / service-account keys only).
+        rows = None
+        export = {
+            "available": False,
+            "range": range_key,
+            "from": None,
+            "to": None,
+            "days": [],
+            "totals": None,
+            "top_models": [],
+            "other": {"count": 0, "requests": 0, "cost_usd": 0.0},
+            "fetched_at": None,
+            "reason": None,
+        }
+        can_export = account_can(account, "usage:read") if account.get("available") else None
+        if can_export is False:
+            export["reason"] = (
+                "当前 Key 没有 usage:read 权限（需 Read only / Full access，或 Custom 勾选 Usage: Read）"
+            )
+            warnings.append("用量导出：" + export["reason"])
+        else:
+            try:
+                rows, exported_at = await self._export_rows_cached(force=force)
+                summary = summarize_usage(rows, range_key)
+                export = {**summary, "available": True, "fetched_at": exported_at, "reason": None}
+            except Exception as exc:  # noqa: BLE001
+                export["reason"] = _export_error(exc)
+                warnings.append("用量导出：" + export["reason"])
+
+        # 5) Budget policies + best-effort spend from the export rows.
+        budgets = {
+            "available": False,
+            "month": None,
+            "month_spend": None,
+            "policies": [],
+            "count": 0,
+            "reason": None,
+        }
+        can_budgets = account_can(account, "budgets:read") if account.get("available") else None
+        if can_budgets is False:
+            budgets["reason"] = (
+                "当前 Key 没有 budgets:read 权限（需 Read only / Full access，或 Custom 勾选 Budgets: Read）"
+            )
+            warnings.append("预算：" + budgets["reason"])
+        elif rows is None:
+            budgets["reason"] = "需要可用的用量导出数据（usage:read）来计算预算已用金额"
+            warnings.append("预算：" + budgets["reason"])
+        else:
+            try:
+                policies = await self._budget_policies_cached(force=force)
+                members = None
+                need_members = any(
+                    isinstance(p, Mapping)
+                    and isinstance(p.get("audience"), Mapping)
+                    and p["audience"].get("mode") in ("only", "except")
+                    for p in policies
+                )
+                if need_members:
+                    can_members = (
+                        account_can(account, "members:read") if account.get("available") else None
+                    )
+                    if can_members is not False:
+                        try:
+                            members = await self._members_cached(force=force)
+                        except Exception as exc:  # noqa: BLE001
+                            warnings.append("成员标签：" + _friendly_error(exc))
+                data = budgets_payload(policies, rows, members=members)
+                budgets = {"available": True, **data, "reason": None}
+            except Exception as exc:  # noqa: BLE001
+                budgets["reason"] = _budgets_error(exc)
+                warnings.append("预算：" + budgets["reason"])
+
+        return json_response(
+            {
+                "generated_at": _utc_now_iso(),
+                "range": range_key,
+                "usage": usage,
+                "account": account,
+                "models": models,
+                "usage_export": export,
+                "budgets": budgets,
+                "warnings": warnings,
+            }
+        )
+
     # ---------------------------------------------------------------- commands
     @staticmethod
     def _in_group(event: AstrMessageEvent) -> bool:
@@ -874,3 +1268,4 @@ class OpenCodeProviderPlugin(Star):
                 )
             finally:
                 self._unregister()
+                unregister_web_apis(self.context, WEB_ROUTES)
