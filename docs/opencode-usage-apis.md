@@ -224,6 +224,8 @@ Key 权限预设（官方说明）：
 - `?range=7d|30d` 只影响概览聚合范围（数据仍来自同一份 90 天导出缓存）；`?refresh=1` 绕过缓存。
 - Console API 全局限速 300 次/分钟/账号，缓存避免多人刷新打满；手动刷新为单次显式绕过。
 - 各区块缓存（额度/工作区/模型目录/导出/预算/成员）按请求代次与 Key 校验后写入：Key 轮换或并发请求乱序完成时不会把旧工作区数据写进缓存。
+- 一次看板聚合固定使用同一个凭据：请求期间 Key 变化时丢弃旧快照并用新 Key 重试一次（再变返回 409），避免工作区 A 的导出与工作区 B 的预算混用。
+- `parse_usage_csv`、`summarize_usage`、`budgets_payload` 在 worker 线程执行；用量汇总按 `(fetched_at, range, UTC 日期)` 缓存，预算结果按 `(凭据, export fetched_at, budgets/members 代次, 成员是否可用, UTC 日期)` 缓存，TTL 取 min(120s, 距下一个 UTC 零点或 endsAt 的秒数)，`refresh=1` 绕过派生缓存。
 - 看板接口由 AstrBot `plugin` 作用域保护（Dashboard 登录或带 `plugin` 权限的 API Key）；handler 还会拒绝没有调用者身份的请求。AstrBot 4.30 Dashboard 为单管理员账号，无按用户角色，因此已登录用户均视为管理员。
 - 预算区块独立于用量导出：只要 Key 有 `budgets:read`，即使没有 `usage:read` 或导出失败也会展示规则（仅未计算已用）；预算请求失败才会整体标记不可用。
 - 前端只有显式 `?mock=1` 才使用 mock 数据；缺少页面桥接时报错。请求进行中切换范围/刷新会排队，过期范围的响应不会渲染到新标签下。

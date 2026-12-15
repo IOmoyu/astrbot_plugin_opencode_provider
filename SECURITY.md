@@ -70,7 +70,15 @@ We aim to acknowledge reports within 7 days.
   schema-validated; empty/HTML/malformed exports are reported as unavailable
   instead of being cached as zero usage. Dashboard caches are generation- and
   key-checked so key rotation or overlapping in-flight fetches cannot publish
-  stale workspace data.
+  stale workspace data. One credential is pinned for the whole dashboard
+  aggregation: if the key changes mid-request the snapshot is discarded and
+  retried once with the new key (a second change returns 409), so rows from one
+  workspace can never be combined with policies from another.
+- CPU-heavy aggregation (CSV parsing, usage summary and budget spend) runs in
+  worker threads so large workspaces do not block AstrBot's event loop. Derived
+  aggregates are cached by credential + upstream snapshot, capped by the next
+  UTC midnight/`endsAt` transition (at most 120 s) and bypassed by explicit
+  refresh; the cache key includes the credential and snapshot generations.
 - Budget spend is an approximation derived from the usage export's `cost_usd`
   (UTC day/month rollups): Go subscription usage may be reported at $0, daily
   budgets are approximated from today's totals, `models` selectors match by

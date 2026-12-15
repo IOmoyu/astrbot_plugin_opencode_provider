@@ -7,7 +7,7 @@
 | 检查 | 命令 | 结果 |
 |---|---|---|
 | 代码风格 | `ruff check .` / `ruff format --check .` | 通过 |
-| 宿主无关单测 | `python -m pytest tests/test_core.py` | **24 passed** |
+| 宿主无关单测 | `python -m pytest tests/test_core.py` | **25 passed** |
 | 视图脚本语法 | `node --check views/usage/app.js` | 通过 |
 | 视图行为检查 | 临时 Node DOM shim（mock / 无桥接 / 范围竞态 / 过期预算 / 缓存标签 / 未知模型） | 通过 |
 | 发布包校验 | 解包后 metadata/views/schema、core 单测、compileall、静态资源 MIME | 通过 |
@@ -22,11 +22,13 @@ PR #2（`feat/usage-dashboard` → `main`）全部通过：
 | Job | 内容 | 结果 |
 |---|---|---|
 | unit (py3.11 / py3.12) | `ruff check`、`ruff format --check`、`node --check views/usage/app.js`、24 core tests | ✅ |
-| integration (AstrBot v4.30.4) | 安装 AstrBot 依赖并运行 `pytest tests`（**46 tests** = 24 core + 22 host） | ✅ |
+| integration (AstrBot v4.30.4) | 安装 AstrBot 依赖并运行 `pytest tests`（**49 tests** = 25 core + 24 host） | ✅ |
 | integration (AstrBot master) | 同上，检测上游 API 漂移 | ✅ |
-| bot review | Sourcery / Codex 自动审查（25 条评论已逐条修复/回复） | ✅ |
+| bot review | Sourcery / Codex 自动审查（首轮 25 条 + 第三轮 2 条评论均已逐条修复/回复/解决） | ✅ |
 
-**评审反馈轮**：首轮 25 条未解决评论（Codex 9 条、Sourcery 16 条）全部处理，覆盖授权与 PII 最小化、CSV 流式限制与格式校验、缓存代次/Key 竞态、模型目录缓存与本地配置合并、预算过期/未知受众/成员缺失/无导出、路由所有权与回滚、前端范围竞态与 mock 兜底、缓存标签、未知模型元数据及测试加固。
+**评审反馈轮**：
+- 首轮 25 条未解决评论（Codex 9 条、Sourcery 16 条）全部处理，覆盖授权与 PII 最小化、CSV 流式限制与格式校验、缓存代次/Key 竞态、模型目录缓存与本地配置合并、预算过期/未知受众/成员缺失/无导出、路由所有权与回滚、前端范围竞态与 mock 兜底、缓存标签、未知模型元数据及测试加固。
+- 第二轮 Codex 2 条（凭据固定、聚合卸载）也已修复：整个聚合固定同一 Key（变化时重试/409）、解析与聚合移入 worker 线程并缓存派生结果（TTL 受 UTC 零点与 `endsAt` 限制）；新增凭据轮换一致性测试、事件循环不阻塞测试与 `budget_next_boundary` 单测。
 
 - 首轮 CI 曾失败一次：`test_dashboard_api` 未在宿主配置中播种 Go 模型行，真实宿主下 `models.items` 为空（桩冒烟因走 `initialize()` 未暴露）。已改为直接播种 source/model 行，并补桩冒烟场景；修复后通过（该临时桩脚本已清理，host 测试保留）。
 
