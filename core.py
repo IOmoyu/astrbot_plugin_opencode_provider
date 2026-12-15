@@ -36,6 +36,18 @@ SOURCE_IDS = {"go": "OpenCode Go", "zen": "OpenCode Zen"}
 
 #: Ranges supported by the Console usage export endpoint (UTC days incl. today).
 USAGE_RANGE_DAYS = {"7d": 7, "30d": 30}
+#: Columns the usage export CSV must provide (cache-write columns are optional).
+USAGE_CSV_REQUIRED = (
+    "day",
+    "user_type",
+    "user_id",
+    "provider",
+    "model",
+    "requests",
+    "input_tokens",
+    "output_tokens",
+    "cost_usd",
+)
 #: Plan keys found in each Go model's ``go.monthly_usage`` mapping.
 GO_PLAN_KEYS = ("go", "go-plus", "go-teams")
 
@@ -340,6 +352,8 @@ def _empty_totals() -> dict:
         "requests": 0,
         "input_tokens": 0,
         "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
         "cache_tokens": 0,
         "cost_usd": 0.0,
     }
@@ -359,19 +373,38 @@ def _csv_float(row: Mapping, key: str) -> float:
         return 0.0
 
 
-def parse_usage_csv(text) -> list[dict]:
-    """Parse the CSV returned by ``GET /console/api/v2/usage/export``.
+def _required_int(row: Mapping, key: str, line_no: int) -> int:
+    raw = row.get(key, "")
+    if raw == "":
+        raise ValueError(f"用量导出格式异常：第 {line_no} 行缺少 {key}")
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"用量导出格式异常：第 {line_no} 行 {key} 无效") from exc
 
-    Tolerates a BOM and whitespace around header names; malformed rows are
-    skipped instead of failing the whole dashboard.
+
+def parse_usage_csv(text) -> list[dict]:
+    """Parse and validate the CSV returned by ``GET /console/api/v2/usage/export``.
+
+    Empty bodies, non-CSV/HTML pages, missing required columns and malformed
+    data rows raise ``ValueError`` so the dashboard marks the export unavailable
+    instead of silently reporting zero usage.  A header-only CSV is a valid
+    empty export.
     """
     if not isinstance(text, str):
         raise ValueError("unexpected usage export")
-    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
+    body = text.lstrip("\ufeff")
+    if not body.strip():
+        raise ValueError("用量导出格式异常：响应为空")
+    reader = csv.DictReader(io.StringIO(body))
     if not reader.fieldnames:
-        return []
+        raise ValueError("用量导出格式异常：缺少表头")
+    field_names = {str(name).strip() for name in reader.fieldnames if name is not None}
+    missing = [column for column in USAGE_CSV_REQUIRED if column not in field_names]
+    if missing:
+        raise ValueError("用量导出格式异常：缺少列 " + "、".join(missing))
     rows: list[dict] = []
-    for raw in reader:
+    for line_no, raw in enumerate(reader, start=2):
         if not isinstance(raw, dict):
             continue
         norm = {
@@ -379,15 +412,39 @@ def parse_usage_csv(text) -> list[dict]:
             for k, v in raw.items()
             if k is not None
         }
+        if not any(norm.values()):
+            continue
         day = norm.get("day", "")
         if not _DATE_RE.fullmatch(day):
-            continue
-
-        cost = _csv_float(norm, "cost_usd")
-        if cost == 0:
-            micro = _csv_int(norm, "cost_micro_cents")
-            if micro:
-                cost = micro / 100_000_000
+            raise ValueError(f"用量导出格式异常：第 {line_no} 行 day 无效")
+        try:
+            date.fromisoformat(day)
+        except ValueError as exc:
+            raise ValueError(f"用量导出格式异常：第 {line_no} 行 day 无效") from exc
+        requests = _required_int(norm, "requests", line_no)
+        input_tokens = _required_int(norm, "input_tokens", line_no)
+        output_tokens = _required_int(norm, "output_tokens", line_no)
+        cost_text = norm.get("cost_usd", "")
+        micro_text = norm.get("cost_micro_cents", "")
+        if cost_text == "" and micro_text == "":
+            raise ValueError(f"用量导出格式异常：第 {line_no} 行缺少成本")
+        cost = 0.0
+        if cost_text != "":
+            try:
+                cost = float(cost_text)
+            except ValueError as exc:
+                raise ValueError(f"用量导出格式异常：第 {line_no} 行 cost_usd 无效") from exc
+        if cost == 0 and micro_text != "":
+            try:
+                cost = int(float(micro_text)) / 100_000_000
+            except ValueError as exc:
+                raise ValueError(
+                    f"用量导出格式异常：第 {line_no} 行 cost_micro_cents 无效"
+                ) from exc
+        read_tokens = _csv_int(norm, "cache_read_tokens")
+        write_tokens = _csv_int(norm, "cache_write_5m_tokens") + _csv_int(
+            norm, "cache_write_1h_tokens"
+        )
         rows.append(
             {
                 "day": day,
@@ -396,15 +453,12 @@ def parse_usage_csv(text) -> list[dict]:
                 "user_name": norm.get("user_name", ""),
                 "provider": norm.get("provider", ""),
                 "model": norm.get("model", ""),
-                "requests": _csv_int(norm, "requests"),
-                "input_tokens": _csv_int(norm, "input_tokens"),
-                "output_tokens": _csv_int(norm, "output_tokens"),
-                "cache_read_tokens": _csv_int(norm, "cache_read_tokens"),
-                "cache_write_tokens": _csv_int(norm, "cache_write_5m_tokens")
-                + _csv_int(norm, "cache_write_1h_tokens"),
-                "cache_tokens": _csv_int(norm, "cache_read_tokens")
-                + _csv_int(norm, "cache_write_5m_tokens")
-                + _csv_int(norm, "cache_write_1h_tokens"),
+                "requests": requests,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cache_read_tokens": read_tokens,
+                "cache_write_tokens": write_tokens,
+                "cache_tokens": read_tokens + write_tokens,
                 "cost_usd": cost,
             }
         )
@@ -442,13 +496,17 @@ def summarize_usage(rows, range_key="7d", today=None) -> dict:
             req = int(row.get("requests") or 0)
             inp = int(row.get("input_tokens") or 0)
             out = int(row.get("output_tokens") or 0)
-            cache = int(row.get("cache_tokens") or 0)
+            cache_read = int(row.get("cache_read_tokens") or 0)
+            cache_write = int(row.get("cache_write_tokens") or 0)
+            cache = int(row.get("cache_tokens") or (cache_read + cache_write))
         except (TypeError, ValueError):
             continue
         for target in (bucket, totals):
             target["requests"] += req
             target["input_tokens"] += inp
             target["output_tokens"] += out
+            target["cache_read_tokens"] += cache_read
+            target["cache_write_tokens"] += cache_write
             target["cache_tokens"] += cache
             target["cost_usd"] += cost
         key = (str(row.get("provider") or ""), str(row.get("model") or ""))
@@ -459,6 +517,8 @@ def summarize_usage(rows, range_key="7d", today=None) -> dict:
         model["requests"] += req
         model["input_tokens"] += inp
         model["output_tokens"] += out
+        model["cache_read_tokens"] += cache_read
+        model["cache_write_tokens"] += cache_write
         model["cache_tokens"] += cache
         model["cost_usd"] += cost
 
@@ -503,7 +563,11 @@ def summarize_usage(rows, range_key="7d", today=None) -> dict:
 
 
 def go_models_payload(data, configured=()) -> dict:
-    """Attach Go quota/privacy metadata to the models configured for Go."""
+    """Attach Go quota/privacy metadata to the models configured for Go.
+
+    Missing catalog entries or missing metadata stay ``None`` (unknown) instead
+    of being reported as free models or unsupported tools.
+    """
     if not isinstance(data, Mapping):
         raise ValueError("unexpected model catalog")
     raw_items = data.get("data")
@@ -518,10 +582,9 @@ def go_models_payload(data, configured=()) -> dict:
     free_total = sum(
         1
         for i in chat_items
-        if not isinstance(
-            (i.get("go") or {}).get("monthly_usage") if isinstance(i.get("go"), Mapping) else None,
-            Mapping,
-        )
+        if isinstance(i.get("go"), Mapping)
+        and "monthly_usage" in i["go"]
+        and i["go"].get("monthly_usage") is None
     )
 
     def _price(text_cost: Mapping, side: str):
@@ -539,43 +602,71 @@ def go_models_payload(data, configured=()) -> dict:
         model = entry.get("model")
         if not isinstance(model, str) or not model:
             continue
-        raw = catalog.get(model) or {}
-        go = raw.get("go") if isinstance(raw.get("go"), Mapping) else {}
-        monthly_raw = go.get("monthly_usage")
+        raw = catalog.get(model)
+        known = isinstance(raw, Mapping)
+        raw_item = raw if known else {}
+        go_raw = raw_item.get("go")
+        go = go_raw if isinstance(go_raw, Mapping) else None
         monthly = None
-        if isinstance(monthly_raw, Mapping):
-            parsed = {
-                key: round(float(value), 2)
-                for key, value in monthly_raw.items()
-                if key in GO_PLAN_KEYS
-                and isinstance(value, (int, float))
-                and not isinstance(value, bool)
-            }
-            monthly = parsed or None
-        limits = raw.get("limit") if isinstance(raw.get("limit"), Mapping) else {}
-        caps = raw.get("capabilities") if isinstance(raw.get("capabilities"), Mapping) else {}
-        tools = caps.get("tools") if isinstance(caps.get("tools"), Mapping) else {}
-        cost = raw.get("cost") if isinstance(raw.get("cost"), Mapping) else {}
+        free = None
+        if go is not None and "monthly_usage" in go:
+            monthly_raw = go.get("monthly_usage")
+            if monthly_raw is None:
+                free = True
+            elif isinstance(monthly_raw, Mapping):
+                parsed = {
+                    key: round(float(value), 2)
+                    for key, value in monthly_raw.items()
+                    if key in GO_PLAN_KEYS
+                    and isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                }
+                if parsed:
+                    monthly = parsed
+                    free = False
+        training = None
+        zdr = None
+        limited_regions = None
+        if go is not None:
+            if "training" in go:
+                training = bool(go.get("training"))
+            if "zdr" in go:
+                zdr = bool(go.get("zdr"))
+            if "limited_regions" in go:
+                limited_regions = bool(go.get("limited_regions"))
+        limits = raw_item.get("limit") if isinstance(raw_item.get("limit"), Mapping) else {}
+        caps = (
+            raw_item.get("capabilities")
+            if isinstance(raw_item.get("capabilities"), Mapping)
+            else {}
+        )
+        tools_raw = caps.get("tools") if isinstance(caps.get("tools"), Mapping) else None
+        tools = (
+            bool(tools_raw.get("supported"))
+            if isinstance(tools_raw, Mapping) and "supported" in tools_raw
+            else None
+        )
+        cost = raw_item.get("cost") if isinstance(raw_item.get("cost"), Mapping) else {}
         text_cost = cost.get("text") if isinstance(cost.get("text"), Mapping) else {}
         items.append(
             {
                 "id": model,
-                "name": raw.get("name")
-                if isinstance(raw.get("name"), str) and raw.get("name")
+                "name": raw_item.get("name")
+                if isinstance(raw_item.get("name"), str) and raw_item.get("name")
                 else model,
                 "enabled": bool(entry.get("enable", True)),
-                "known": bool(raw),
-                "free": monthly is None,
+                "known": known,
+                "free": free,
                 "monthly_usage": monthly,
-                "training": bool(go.get("training", False)),
-                "zdr": bool(go.get("zdr", False)),
-                "limited_regions": bool(go.get("limited_regions", False)),
+                "training": training,
+                "zdr": zdr,
+                "limited_regions": limited_regions,
                 "context": limits.get("context")
                 if isinstance(limits.get("context"), int)
                 else None,
-                "tools": bool(tools.get("supported", False)),
-                "input_price": _price(text_cost, "input"),
-                "output_price": _price(text_cost, "output"),
+                "tools": tools,
+                "input_price": _price(text_cost, "input") if known else None,
+                "output_price": _price(text_cost, "output") if known else None,
             }
         )
     return {
@@ -587,7 +678,11 @@ def go_models_payload(data, configured=()) -> dict:
 
 
 def account_payload(data) -> dict:
-    """Normalize ``GET /console/api/v2/me`` for the dashboard header."""
+    """Normalize ``GET /console/api/v2/me`` for the dashboard header.
+
+    Only the workspace name, credential kind and role leave this function; the
+    key owner's email, key prefix and workspace ID are intentionally dropped.
+    """
     if not isinstance(data, Mapping):
         raise ValueError("unexpected account payload")
     ws = data.get("workspace") if isinstance(data.get("workspace"), Mapping) else {}
@@ -596,28 +691,17 @@ def account_payload(data) -> dict:
     label = "OpenCode Key"
     if kind == "service_key":
         sa = cred.get("service_account") if isinstance(cred.get("service_account"), Mapping) else {}
-        name = sa.get("name") or sa.get("id")
-        label = f"服务账号 · {name}" if name else "服务账号 Key"
+        name = sa.get("name")
+        label = f"服务账号 · {name}" if isinstance(name, str) and name else "服务账号 Key"
     elif kind == "personal_key":
-        member = cred.get("member") if isinstance(cred.get("member"), Mapping) else {}
-        who = member.get("email") or member.get("name") or cred.get("key_prefix")
-        label = f"个人 Key · {who}" if who else "个人 Key"
+        label = "个人 Key"
     elif kind == "session":
         label = "浏览器会话"
     scopes = data.get("scopes")
     scopes = [s for s in scopes if isinstance(s, str)] if isinstance(scopes, list) else []
     return {
-        "workspace": {
-            "id": str(ws.get("id") or ""),
-            "name": str(ws.get("name") or ""),
-        },
-        "credential": {
-            "kind": kind,
-            "label": label,
-            "key_prefix": cred.get("key_prefix")
-            if isinstance(cred.get("key_prefix"), str)
-            else None,
-        },
+        "workspace": {"name": str(ws.get("name") or "")},
+        "credential": {"kind": kind, "label": label},
         "effective_role": data.get("effective_role")
         if isinstance(data.get("effective_role"), str)
         else None,
@@ -692,7 +776,28 @@ def _audience_text(audience) -> str:
     return str(mode or "未知范围")
 
 
+_AUDIENCE_MODES = frozenset(
+    {
+        "workspace",
+        "everyone",
+        "only",
+        "except",
+        "members",
+        "except-members",
+        "all-service-accounts",
+        "service-accounts",
+        "except-service-accounts",
+    }
+)
+
+
 def _audience_match(row, audience, members):
+    """True/False when resolvable; None when the audience cannot be resolved.
+
+    ``None`` is returned for unsupported audience modes, for tag audiences
+    without a member listing, and for usage rows whose member is absent from the
+    fetched listing (the caller maps these to distinct reasons).
+    """
     if not isinstance(audience, Mapping):
         return None
     mode = audience.get("mode")
@@ -707,7 +812,10 @@ def _audience_match(row, audience, members):
             return False
         if members is None:
             return None
-        tags = set((members.get(uid) or {}).get("tags", []))
+        record = members.get(uid)
+        if record is None:
+            return None
+        tags = set(record.get("tags", []))
         wanted = {t for t in (audience.get("tags") or []) if isinstance(t, str)}
         hit = bool(tags & wanted)
         return hit if mode == "only" else not hit
@@ -761,18 +869,68 @@ def _selector_match(row, selector):
     return True
 
 
-def budgets_payload(policies, rows, members=None, today=None) -> dict:
-    """Summarize budget policies and best-effort month/day spend from export rows."""
+def _utc_now(value=None) -> datetime:
+    if value is None:
+        return datetime.now(timezone.utc)
+    if isinstance(value, datetime):
+        return (
+            value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        )
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return (
+            parsed.astimezone(timezone.utc)
+            if parsed.tzinfo
+            else parsed.replace(tzinfo=timezone.utc)
+        )
+    raise ValueError("invalid datetime")
+
+
+def _budget_expired(ends_at, *, today: date, now: datetime) -> bool:
+    """Whether ``endsAt`` has passed.
+
+    A bare date applies through that UTC day (expires when ``today > date``);
+    a timestamp applies at that instant.  Unparseable values are treated as not
+    expired, matching the API's "ignored when unparseable" behaviour.
+    """
+    if not isinstance(ends_at, str) or not ends_at.strip():
+        return False
+    text = ends_at.strip()
+    if _DATE_RE.fullmatch(text):
+        try:
+            return date.fromisoformat(text) < today
+        except ValueError:
+            return False
+    try:
+        instant = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=timezone.utc)
+    return now >= instant.astimezone(timezone.utc)
+
+
+def budgets_payload(policies, rows, members=None, today=None, now=None) -> dict:
+    """Summarize budget policies and best-effort month/day spend from export rows.
+
+    ``rows=None`` builds a config-only view: rules stay visible with a reason
+    that no usage export is available, without spend/ratio/within values.
+    Expired rules are shown but never carry spend, over-budget badges or status.
+    """
     if not isinstance(policies, list):
         raise ValueError("unexpected budget policies")
-    if not isinstance(rows, list):
+    if rows is not None and not isinstance(rows, list):
         raise ValueError("unexpected usage rows")
     end = _utc_date(today)
+    current = _utc_now(now)
     today_str = end.isoformat()
     month_start = f"{end.year:04d}-{end.month:02d}-01"
+    row_list = rows if rows is not None else []
     month_rows = [
         r
-        for r in rows
+        for r in row_list
         if isinstance(r, Mapping)
         and isinstance(r.get("day"), str)
         and month_start <= r["day"] <= today_str
@@ -781,13 +939,13 @@ def budgets_payload(policies, rows, members=None, today=None) -> dict:
     def _sum(items) -> float:
         return round(sum(float(i.get("cost_usd") or 0) for i in items), 6)
 
-    month_spend = _sum(month_rows)
+    month_spend = _sum(month_rows) if rows is not None else None
     policies_out = []
-    order = 0
     for policy in policies:
         if not isinstance(policy, Mapping):
             continue
         audience = policy.get("audience") if isinstance(policy.get("audience"), Mapping) else {}
+        audience_mode = audience.get("mode") if isinstance(audience.get("mode"), str) else None
         rules_in = policy.get("rules") if isinstance(policy.get("rules"), list) else []
         rules_out = []
         for rule in rules_in:
@@ -804,32 +962,38 @@ def budgets_payload(policies, rows, members=None, today=None) -> dict:
             selector_ok = not selector.get("vendors") and selector.get("inputPriceAtLeast") is None
             selector_approx = bool(selector.get("models"))
             ends_at = rule.get("endsAt") if isinstance(rule.get("endsAt"), str) else None
-            expired = False
-            if ends_at:
-                try:
-                    expired = date.fromisoformat(ends_at[:10]) < end
-                except ValueError:
-                    expired = False
-            period_rows = [
-                r
-                for r in rows
-                if isinstance(r, Mapping)
-                and isinstance(r.get("day"), str)
-                and (
-                    (month_start <= r["day"] <= today_str)
-                    if period == "month"
-                    else r["day"] == today_str
-                )
-            ]
+            expired = _budget_expired(ends_at, today=end, now=current)
             reason = None
             matched = []
-            if not selector_ok:
+            if expired:
+                reason = "预算已过期（endsAt 已过），不再生效"
+            elif rows is None:
+                reason = "需要可用的用量导出数据（usage:read）来计算已用金额"
+            elif not selector_ok:
                 reason = "选择器含供应商/价格条件，暂无法从用量导出计算"
+            elif audience_mode not in _AUDIENCE_MODES:
+                reason = f"不支持的受众类型：{audience_mode or '未指定'}"
             else:
+                period_rows = [
+                    r
+                    for r in row_list
+                    if isinstance(r, Mapping)
+                    and isinstance(r.get("day"), str)
+                    and (
+                        (month_start <= r["day"] <= today_str)
+                        if period == "month"
+                        else r["day"] == today_str
+                    )
+                ]
                 for r in period_rows:
                     a = _audience_match(r, audience, members)
                     if a is None:
-                        reason = "需要读取成员标签（缺少 members:read 权限）"
+                        if audience_mode in ("only", "except") and members is None:
+                            reason = "需要读取成员标签（缺少 members:read 权限）"
+                        elif audience_mode in ("only", "except"):
+                            reason = "成员列表缺少部分成员记录，无法计算标签受众"
+                        else:
+                            reason = "无法计算受众范围"
                         break
                     if not a:
                         continue
@@ -903,13 +1067,12 @@ def budgets_payload(policies, rows, members=None, today=None) -> dict:
                     entry["ratio"] = round(spent / limit, 4) if limit > 0 else None
                     entry["within"] = spent <= limit
             rules_out.append(entry)
-            order += 1
         if rules_out:
             policies_out.append(
                 {
                     "id": policy.get("id") if isinstance(policy.get("id"), str) else None,
                     "audience": {
-                        "mode": audience.get("mode") or "unknown",
+                        "mode": audience_mode or "unknown",
                         "label": _audience_text(audience),
                     },
                     "rules": rules_out,
@@ -918,6 +1081,7 @@ def budgets_payload(policies, rows, members=None, today=None) -> dict:
     return {
         "month": f"{end.year:04d}-{end.month:02d}",
         "month_spend": month_spend,
+        "spend_available": rows is not None,
         "policies": policies_out,
         "count": sum(len(p["rules"]) for p in policies_out),
     }
