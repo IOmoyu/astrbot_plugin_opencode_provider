@@ -637,49 +637,59 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
 
         plugin._get = usage_get
         plugin._usage_cache = None
+        request = SimpleNamespace(query={}, username="admin")
+        with patch.object(plugin_main, "request", request):
+            response = await plugin.page_usage()
+            self.assertEqual(response.status_code, 200)
+            body = json.loads(response.body)
+            self.assertTrue(body["usable"])
+            self.assertEqual([w["key"] for w in body["windows"]], ["rolling", "weekly", "monthly"])
+            self.assertEqual(body["windows"][0]["label"], "5 小时")
+            self.assertEqual(body["windows"][0]["percent"], 37)
+            self.assertTrue(body["windows"][2]["rate_limited"])
+            self.assertFalse(body["cached"])
+            self.assertTrue(body["fetched_at"].endswith("Z"))
+            self.assertEqual(calls, [USAGE])
+            self.assertNotIn("mock-not-a-real-token", response.body.decode("utf-8"))
 
-        response = await plugin.page_usage()
-        self.assertEqual(response.status_code, 200)
-        body = json.loads(response.body)
-        self.assertTrue(body["usable"])
-        self.assertEqual([w["key"] for w in body["windows"]], ["rolling", "weekly", "monthly"])
-        self.assertEqual(body["windows"][0]["label"], "5 小时")
-        self.assertEqual(body["windows"][0]["percent"], 37)
-        self.assertTrue(body["windows"][2]["rate_limited"])
-        self.assertFalse(body["cached"])
-        self.assertTrue(body["fetched_at"].endswith("Z"))
-        self.assertEqual(calls, [USAGE])
-        self.assertNotIn("mock-not-a-real-token", response.body.decode("utf-8"))
+            # Second call within the TTL is served from cache.
+            cached = await plugin.page_usage()
+            cached_body = json.loads(cached.body)
+            self.assertTrue(cached_body["cached"])
+            self.assertEqual(len(calls), 1)
 
-        # Second call within the TTL is served from cache.
-        cached = await plugin.page_usage()
-        cached_body = json.loads(cached.body)
-        self.assertTrue(cached_body["cached"])
-        self.assertEqual(len(calls), 1)
+            # Missing key and upstream errors produce friendly JSON errors.
+            no_key = OpenCodeProviderPlugin(
+                SimpleNamespace(provider_manager=manager), dict(conf, api_key="")
+            )
+            missing = await no_key.page_usage()
+            self.assertEqual(missing.status_code, 400)
+            self.assertIn("API Key", json.loads(missing.body)["message"])
 
-        # Missing key and upstream errors produce friendly JSON errors.
-        no_key = OpenCodeProviderPlugin(
-            SimpleNamespace(provider_manager=manager), dict(conf, api_key="")
-        )
-        missing = await no_key.page_usage()
-        self.assertEqual(missing.status_code, 400)
-        self.assertIn("API Key", json.loads(missing.body)["message"])
+            async def upstream_down(url):
+                raise OpenCodeHTTPError(429)
 
-        async def upstream_down(url):
-            raise OpenCodeHTTPError(429)
+            plugin._get = upstream_down
+            plugin._usage_cache = None
+            failed = await plugin.page_usage()
+            self.assertEqual(failed.status_code, 502)
+            self.assertIn("请求过于频繁", json.loads(failed.body)["message"])
 
-        plugin._get = upstream_down
-        plugin._usage_cache = None
-        failed = await plugin.page_usage()
-        self.assertEqual(failed.status_code, 502)
-        self.assertIn("请求过于频繁", json.loads(failed.body)["message"])
+            # An unauthenticated caller is rejected before any upstream call.
+            anonymous = SimpleNamespace(query={}, username="")
+            with patch.object(plugin_main, "request", anonymous):
+                denied = await plugin.page_usage()
+            self.assertEqual(denied.status_code, 403)
+            self.assertIn("未授权", json.loads(denied.body)["message"])
         await plugin.terminate()
         self.assertEqual(stats["routes"], [])
 
     @staticmethod
     def _usage_csv_for_today() -> str:
         today = datetime.now(timezone.utc).date()
-        yday = (today - timedelta(days=1)).isoformat()
+        # Keep both fixture days inside the current UTC month so month-to-date
+        # budget assertions hold on the first day of any month.
+        yday = max(today - timedelta(days=1), today.replace(day=1)).isoformat()
         tday = today.isoformat()
         header = (
             "day,user_type,user_id,user_name,provider,model,requests,input_tokens,"
@@ -718,12 +728,15 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         api_calls: list[str] = []
         csv_calls: list[str] = []
         usage_calls: list[str] = []
+        go_model_calls = 0
 
         async def fake_api_get(url, key=None):
+            nonlocal go_model_calls
             api_calls.append(url)
             if url == CONSOLE_ME:
                 return account
             if url == GO_MODELS:
+                go_model_calls += 1
                 return GO_MODELS_FIXTURE
             if url == CONSOLE_BUDGET_POLICIES:
                 return BUDGETS_FIXTURE
@@ -742,10 +755,11 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         plugin._get = usage_get
         plugin._usage_cache = None
         query: dict = {}
+        request = SimpleNamespace(query=query, username="admin")
         with (
             patch.object(plugin_main, "api_get", fake_api_get),
             patch.object(plugin_main, "api_get_csv", fake_csv),
-            patch.object(plugin_main, "request", SimpleNamespace(query=query)),
+            patch.object(plugin_main, "request", request),
         ):
             response = await plugin.page_dashboard()
             self.assertEqual(response.status_code, 200)
@@ -757,6 +771,8 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(body["account"]["workspace"]["name"], "Acme Inc.")
             self.assertTrue(body["account"]["available"])
+            self.assertNotIn("ada@example.com", response.body.decode("utf-8"))
+            self.assertNotIn("oc_sk_1a2b", response.body.decode("utf-8"))
             self.assertTrue(body["models"]["available"])
             self.assertEqual(
                 [m["id"] for m in body["models"]["items"]],
@@ -769,6 +785,8 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(export["available"])
             self.assertEqual(export["totals"]["requests"], 17)
             self.assertAlmostEqual(export["totals"]["cost_usd"], 3.0)
+            self.assertEqual(export["totals"]["cache_read_tokens"], 500)
+            self.assertEqual(export["totals"]["cache_write_tokens"], 0)
             self.assertEqual(len(export["days"]), 7)
             self.assertEqual(export["top_models"][0]["model"], "deepseek-v4.1-flash")
             self.assertAlmostEqual(export["top_models"][0]["share"], 0.5)
@@ -776,29 +794,41 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
 
             budgets = body["budgets"]
             self.assertTrue(budgets["available"])
-            self.assertEqual(budgets["count"], 4)
+            self.assertTrue(budgets["spend_available"])
+            self.assertEqual(budgets["count"], 5)
             self.assertAlmostEqual(budgets["month_spend"], 3.0)
             workspace_rule = budgets["policies"][0]["rules"][0]
             self.assertAlmostEqual(workspace_rule["spent"], 3.0)
             tags_rule = budgets["policies"][1]["rules"][0]
-            self.assertEqual(
-                tags_rule["audience"]
-                if "audience" in tags_rule
-                else budgets["policies"][1]["audience"]["label"],
-                "标签：platform",
-            )
+            self.assertEqual(budgets["policies"][1]["audience"]["label"], "标签：platform")
             self.assertAlmostEqual(tags_rule["spent"], 2.5)
             self.assertEqual(tags_rule["worst"]["name"], "Ada")
             sa_rule = budgets["policies"][2]["rules"][0]
             self.assertAlmostEqual(sa_rule["spent"], 0.5)
-            self.assertIsNone(budgets["policies"][3]["rules"][0]["spent"])
+            vendor_rule = budgets["policies"][3]["rules"][0]
+            self.assertIsNone(vendor_rule["spent"])
+            self.assertIn("供应商/价格", vendor_rule["reason"])
+            expired_rule = budgets["policies"][4]["rules"][0]
+            self.assertTrue(expired_rule["expired"])
+            self.assertIsNone(expired_rule["spent"])
+            self.assertIsNone(expired_rule["within"])
+            self.assertIn("已过期", expired_rule["reason"])
             self.assertEqual(body["warnings"], [])
 
             # Second call: everything served from caches.
             before = (len(api_calls), len(csv_calls), len(usage_calls))
+            go_before = go_model_calls
             again = json.loads((await plugin.page_dashboard()).body)
             self.assertEqual((len(api_calls), len(csv_calls), len(usage_calls)), before)
             self.assertTrue(again["usage"]["cached"])
+
+            # Local model toggles show up immediately even while the catalog
+            # metadata cache is warm (no extra GO_MODELS request).
+            astrbot_config["provider"][1]["enable"] = True
+            toggled = json.loads((await plugin.page_dashboard()).body)
+            self.assertTrue(toggled["models"]["items"][1]["enabled"])
+            self.assertEqual(go_model_calls, go_before)
+            self.assertEqual(len(api_calls), before[0])
 
             # Range switch reuses the cached 90d export; refresh=1 bypasses caches.
             query["range"] = "30d"
@@ -811,6 +841,8 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             await plugin.page_dashboard()
             self.assertGreater(len(api_calls), before[0])
             self.assertGreater(len(csv_calls), before[1])
+            self.assertGreater(len(usage_calls), before[2])
+            self.assertGreater(go_model_calls, go_before)
             await plugin.terminate()
             self.assertEqual(stats["routes"], [])
 
@@ -841,7 +873,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(plugin_main, "api_get", fake_api_get),
             patch.object(plugin_main, "api_get_csv", side_effect=AssertionError("no export")),
-            patch.object(plugin_main, "request", SimpleNamespace(query={})),
+            patch.object(plugin_main, "request", SimpleNamespace(query={}, username="admin")),
         ):
             body = json.loads((await plugin.page_dashboard()).body)
         self.assertTrue(body["usage"]["usable"])
@@ -854,6 +886,62 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         await plugin.terminate()
         self.assertEqual(stats["routes"], [])
 
+    async def test_dashboard_budgets_without_usage_scope(self):
+        manager = _make_manager()
+        self._reset()
+        conf = dict(BASE_CONF, enable_zen=False)
+        plugin, _, stats = _make_plugin(manager, conf)
+
+        account = copy.deepcopy(ACCOUNT_FIXTURE)
+        account["scopes"] = ["budgets:read", "members:read"]
+        account["permissions"] = "restricted"
+        api_calls: list[str] = []
+
+        async def fake_api_get(url, key=None):
+            api_calls.append(url)
+            if url == CONSOLE_ME:
+                return account
+            if url == GO_MODELS:
+                return GO_MODELS_FIXTURE
+            if url == CONSOLE_BUDGET_POLICIES:
+                return BUDGETS_FIXTURE
+            if url.startswith(CONSOLE_MEMBERS):
+                return MEMBERS_FIXTURE
+            raise AssertionError(f"unexpected request {url}")
+
+        async def usage_get(url):
+            return USAGE_FIXTURE
+
+        plugin._get = usage_get
+        plugin._usage_cache = None
+        with (
+            patch.object(plugin_main, "api_get", fake_api_get),
+            patch.object(plugin_main, "api_get_csv", side_effect=AssertionError("no export")),
+            patch.object(plugin_main, "request", SimpleNamespace(query={}, username="admin")),
+        ):
+            body = json.loads((await plugin.page_dashboard()).body)
+
+        self.assertFalse(body["usage_export"]["available"])
+        self.assertIn("usage:read", body["usage_export"]["reason"])
+        budgets = body["budgets"]
+        self.assertTrue(budgets["available"])
+        self.assertFalse(budgets["spend_available"])
+        self.assertIsNone(budgets["month_spend"])
+        self.assertEqual(budgets["count"], 5)
+        workspace_rule = budgets["policies"][0]["rules"][0]
+        self.assertIsNone(workspace_rule["spent"])
+        self.assertIn("用量导出", workspace_rule["reason"])
+        expired_rule = budgets["policies"][4]["rules"][0]
+        self.assertTrue(expired_rule["expired"])
+        self.assertIn("已过期", expired_rule["reason"])
+        self.assertEqual(
+            [u for u in api_calls if u == CONSOLE_BUDGET_POLICIES], [CONSOLE_BUDGET_POLICIES]
+        )
+        self.assertTrue(any(u.startswith(CONSOLE_MEMBERS) for u in api_calls))
+        self.assertTrue(any("预算" in w and "用量导出" in w for w in body["warnings"]))
+        await plugin.terminate()
+        self.assertEqual(stats["routes"], [])
+
     async def test_dashboard_requires_api_key(self):
         manager = _make_manager()
         self._reset()
@@ -861,11 +949,211 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [r[0] for r in stats["routes"]], [f"/{PLUGIN_NAME}/usage", f"/{PLUGIN_NAME}/dashboard"]
         )
-        response = await plugin.page_dashboard()
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("API Key", json.loads(response.body)["message"])
+        with patch.object(plugin_main, "request", SimpleNamespace(query={}, username="admin")):
+            response = await plugin.page_dashboard()
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("API Key", json.loads(response.body)["message"])
+            usage_response = await plugin.page_usage()
+            self.assertEqual(usage_response.status_code, 400)
+        with patch.object(plugin_main, "request", SimpleNamespace(query={}, username="")):
+            denied = await plugin.page_dashboard()
+            self.assertEqual(denied.status_code, 403)
+            self.assertIn("未授权", json.loads(denied.body)["message"])
         await plugin.terminate()
         self.assertEqual(stats["routes"], [])
+
+    async def test_dashboard_route_ownership_on_hot_reload(self):
+        manager = _make_manager()
+        self._reset()
+        conf = dict(BASE_CONF, enable_zen=False)
+        plugin_a, context, stats = _make_plugin(manager, conf)
+        # Simulate hot reload: the replacement instance registers first.
+        plugin_b = OpenCodeProviderPlugin(context, conf)
+        self.assertEqual(len(stats["routes"]), 2)
+        self.assertTrue(all(api[1].__self__ is plugin_b for api in stats["routes"]))
+
+        # Terminating the old instance must not remove the replacement's routes.
+        await plugin_a.terminate()
+        self.assertEqual(len(stats["routes"]), 2)
+        self.assertTrue(all(api[1].__self__ is plugin_b for api in stats["routes"]))
+        await plugin_b.terminate()
+        self.assertEqual(stats["routes"], [])
+
+    async def test_register_usage_page_rolls_back_partial_failure(self):
+        manager = _make_manager()
+        self._reset()
+        conf = dict(BASE_CONF, enable_zen=False)
+
+        context = _make_context(manager)
+        context.registered_web_apis = []
+        calls: list[str] = []
+
+        def register(route, handler, methods, desc):
+            calls.append(route)
+            if len(calls) == 1:
+                context.registered_web_apis.append((route, handler, methods, desc))
+            else:
+                raise RuntimeError("boom")
+
+        context.register_web_api = register
+        OpenCodeProviderPlugin(context, conf)
+        self.assertEqual(calls, [f"/{PLUGIN_NAME}/usage", f"/{PLUGIN_NAME}/dashboard"])
+        self.assertEqual(context.registered_web_apis, [])
+
+        # When a hot reload fails halfway, handlers replaced by this attempt are
+        # rolled back and the previous instance's handlers are restored.
+        old_handler = lambda: None  # noqa: E731
+        old_entry = (f"/{PLUGIN_NAME}/usage", old_handler, ["GET"], "old")
+        context = _make_context(manager)
+        context.registered_web_apis = [old_entry]
+        calls = []
+
+        def register_restore(route, handler, methods, desc):
+            calls.append(route)
+            if len(calls) == 2:
+                raise RuntimeError("boom")
+            for idx, api in enumerate(context.registered_web_apis):
+                if api[0] == route and api[2] == methods:
+                    context.registered_web_apis[idx] = (route, handler, methods, desc)
+                    return
+            context.registered_web_apis.append((route, handler, methods, desc))
+
+        context.register_web_api = register_restore
+        OpenCodeProviderPlugin(context, conf)
+        self.assertEqual(context.registered_web_apis, [old_entry])
+
+    async def test_dashboard_cache_races(self):
+        manager = _make_manager()
+        self._reset()
+        plugin, _, _ = _make_plugin(manager, dict(BASE_CONF, enable_zen=False))
+        plugin._account_cache = None
+        plugin._account_gen = 0
+
+        # A key rotated mid-fetch must not publish the old workspace under the
+        # new key.
+        gate = asyncio.Event()
+
+        async def slow_get(url, key=None):
+            await gate.wait()
+            return copy.deepcopy(ACCOUNT_FIXTURE)
+
+        with patch.object(plugin_main, "api_get", slow_get):
+            task = asyncio.create_task(plugin._account_cached(force=True))
+            await asyncio.sleep(0.01)
+            plugin.config["api_key"] = "rotated-token"
+            gate.set()
+            await task
+        self.assertIsNone(plugin._account_cache)
+
+        # Overlapping requests: an older response completing last must not
+        # overwrite the newer snapshot.
+        plugin.config["api_key"] = BASE_CONF["api_key"]
+        plugin._account_cache = None
+        plugin._account_gen = 0
+        gate2 = asyncio.Event()
+        started = 0
+        newer = copy.deepcopy(ACCOUNT_FIXTURE)
+        newer["workspace"]["name"] = "New Workspace"
+        older = copy.deepcopy(ACCOUNT_FIXTURE)
+        older["workspace"]["name"] = "Old Workspace"
+
+        async def racing_get(url, key=None):
+            nonlocal started
+            started += 1
+            if started == 1:
+                await gate2.wait()
+                return older
+            return newer
+
+        with patch.object(plugin_main, "api_get", racing_get):
+            first = asyncio.create_task(plugin._account_cached(force=True))
+            await asyncio.sleep(0.01)
+            second = asyncio.create_task(plugin._account_cached(force=True))
+            for _ in range(50):
+                if plugin._account_cache is not None:
+                    break
+                await asyncio.sleep(0.01)
+            gate2.set()
+            await asyncio.gather(first, second)
+        self.assertIsNotNone(plugin._account_cache)
+        self.assertEqual(plugin._account_cache[2]["workspace"]["name"], "New Workspace")
+        await plugin.terminate()
+
+    async def test_api_get_csv_streams_and_limits(self):
+        class FakeStreamResponse:
+            def __init__(self, status=200, chunks=(), headers=None):
+                self.status_code = status
+                self.headers = headers or {}
+                self._chunks = chunks
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def aiter_bytes(self):
+                for chunk in self._chunks:
+                    yield chunk
+
+        class FakeAsyncClient:
+            def __init__(self, response):
+                self._response = response
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            def stream(self, method, url, headers=None):
+                return self._response
+
+        def client_for(response):
+            return lambda **kwargs: FakeAsyncClient(response)
+
+        with patch.object(
+            plugin_main.httpx,
+            "AsyncClient",
+            client_for(FakeStreamResponse(chunks=[b"day,user_type\r\n", b"2026-12-15,member\r\n"])),
+        ):
+            text = await plugin_main.api_get_csv("https://opencode.ai/export", "k")
+        self.assertEqual(text, "day,user_type\r\n2026-12-15,member\r\n")
+
+        with (
+            patch.object(plugin_main, "MAX_CSV_BYTES", 10),
+            patch.object(
+                plugin_main.httpx,
+                "AsyncClient",
+                client_for(FakeStreamResponse(chunks=[b"123456", b"789012"])),
+            ),
+            self.assertRaises(ValueError) as raised,
+        ):
+            await plugin_main.api_get_csv("https://opencode.ai/export", "k")
+        self.assertIn("过大", str(raised.exception))
+
+        with (
+            patch.object(plugin_main, "MAX_CSV_BYTES", 10),
+            patch.object(
+                plugin_main.httpx,
+                "AsyncClient",
+                client_for(FakeStreamResponse(chunks=[], headers={"Content-Length": "11"})),
+            ),
+            self.assertRaises(ValueError),
+        ):
+            await plugin_main.api_get_csv("https://opencode.ai/export", "k")
+
+        with (
+            patch.object(
+                plugin_main.httpx,
+                "AsyncClient",
+                client_for(FakeStreamResponse(status=429, headers={"Retry-After": "7"})),
+            ),
+            self.assertRaises(OpenCodeHTTPError) as failed,
+        ):
+            await plugin_main.api_get_csv("https://opencode.ai/export", "k")
+        self.assertEqual(failed.exception.status, 429)
+        self.assertEqual(failed.exception.retry_after, "7")
 
     async def test_api_get_accepts_json_arrays(self):
         class FakeResponse:
