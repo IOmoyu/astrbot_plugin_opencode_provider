@@ -49,6 +49,7 @@ from .core import (
     account_can,
     account_payload,
     available_models,
+    budget_next_boundary,
     budgets_payload,
     go_models_payload,
     linked_model,
@@ -80,6 +81,10 @@ MODELS_CACHE_SECONDS = 3600.0
 EXPORT_CACHE_SECONDS = 300.0
 BUDGET_CACHE_SECONDS = 300.0
 MEMBERS_CACHE_SECONDS = 600.0
+#: Derived aggregates (usage summary / budget spend) are cached briefly, capped
+#: by the next UTC midnight or ``endsAt`` transition.
+BUDGET_RESULT_CACHE_SECONDS = 120.0
+SUMMARY_CACHE_MAX = 8
 #: Refuse absurdly large usage-export CSV files.
 MAX_CSV_BYTES = 16 * 1024 * 1024
 #: Plugin Web API routes registered by this plugin.
@@ -317,6 +322,10 @@ class OpenCodeProviderPlugin(Star):
         self._export_cache: tuple[float, str, list, str] | None = None
         self._budgets_cache: tuple[float, str, list] | None = None
         self._members_cache: tuple[float, str, dict] | None = None
+        # Derived aggregates are keyed by upstream snapshot metadata so polling
+        # does not repeat CPU-heavy work on the event loop.
+        self._summary_cache: dict[tuple[str, str, str], dict] = {}
+        self._budget_result_cache: tuple[float, tuple, dict] | None = None
         # Per-cache fetch generations: overlapping/key-changed fetches may only
         # publish results that are still current.
         self._usage_gen = 0
@@ -758,6 +767,8 @@ class OpenCodeProviderPlugin(Star):
             self._export_cache = None
             self._budgets_cache = None
             self._members_cache = None
+            self._summary_cache = {}
+            self._budget_result_cache = None
             for attr in (
                 "_usage_gen",
                 "_account_gen",
@@ -985,21 +996,24 @@ class OpenCodeProviderPlugin(Star):
             )
         return None
 
-    async def _usage_windows_cached(self, *, force: bool = False) -> dict:
+    async def _usage_windows_cached(self, *, force: bool = False, key: str | None = None) -> dict:
+        pinned = self._api_key if key is None else key
         now = time.monotonic()
         cache = self._usage_cache
         if (
             not force
             and cache is not None
-            and cache[1] == self._api_key
+            and cache[1] == pinned
             and now - cache[0] < USAGE_CACHE_SECONDS
         ):
             payload = dict(cache[2])
             payload["cached"] = True
             return payload
-        key = self._api_key
         gen = self._bump_generation("_usage_gen")
-        raw = await self._get(USAGE)
+        if pinned == self._api_key:
+            raw = await self._get(USAGE)
+        else:
+            raw = await api_get(USAGE, pinned)
         windows = usage_payload(raw)
         payload = {
             **windows,
@@ -1007,25 +1021,25 @@ class OpenCodeProviderPlugin(Star):
             "cache_seconds": int(USAGE_CACHE_SECONDS),
             "cached": False,
         }
-        if gen == self._usage_gen and key == self._api_key:
-            self._usage_cache = (time.monotonic(), key, payload)
+        if gen == self._usage_gen and pinned == self._api_key:
+            self._usage_cache = (time.monotonic(), pinned, payload)
         return payload
 
-    async def _account_cached(self, *, force: bool = False) -> dict:
+    async def _account_cached(self, *, force: bool = False, key: str | None = None) -> dict:
+        pinned = self._api_key if key is None else key
         now = time.monotonic()
         cache = self._account_cache
         if (
             not force
             and cache is not None
-            and cache[1] == self._api_key
+            and cache[1] == pinned
             and now - cache[0] < ACCOUNT_CACHE_SECONDS
         ):
             return cache[2]
-        key = self._api_key
         gen = self._bump_generation("_account_gen")
-        data = account_payload(await api_get(CONSOLE_ME, key))
-        if gen == self._account_gen and key == self._api_key:
-            self._account_cache = (time.monotonic(), key, data)
+        data = account_payload(await api_get(CONSOLE_ME, pinned))
+        if gen == self._account_gen and pinned == self._api_key:
+            self._account_cache = (time.monotonic(), pinned, data)
         return data
 
     def _configured_go_rows(self) -> list[dict]:
@@ -1057,59 +1071,64 @@ class OpenCodeProviderPlugin(Star):
                 self._models_cache = (time.monotonic(), raw)
         return go_models_payload(raw, self._configured_go_rows())
 
-    async def _export_rows_cached(self, *, force: bool = False) -> tuple[list, str]:
+    async def _export_rows_cached(
+        self, *, force: bool = False, key: str | None = None
+    ) -> tuple[list, str]:
+        pinned = self._api_key if key is None else key
         now = time.monotonic()
         cache = self._export_cache
         if (
             not force
             and cache is not None
-            and cache[1] == self._api_key
+            and cache[1] == pinned
             and now - cache[0] < EXPORT_CACHE_SECONDS
         ):
             return cache[2], cache[3]
-        key = self._api_key
         gen = self._bump_generation("_export_gen")
-        text = await api_get_csv(f"{CONSOLE_USAGE_EXPORT}?range=90d", key)
-        rows = parse_usage_csv(text)
+        text = await api_get_csv(f"{CONSOLE_USAGE_EXPORT}?range=90d", pinned)
+        rows = await asyncio.to_thread(parse_usage_csv, text)
         fetched_at = _utc_now_iso()
-        if gen == self._export_gen and key == self._api_key:
-            self._export_cache = (time.monotonic(), key, rows, fetched_at)
+        if gen == self._export_gen and pinned == self._api_key:
+            self._export_cache = (time.monotonic(), pinned, rows, fetched_at)
+            self._summary_cache = {}
+            self._budget_result_cache = None
         return rows, fetched_at
 
-    async def _budget_policies_cached(self, *, force: bool = False) -> list:
+    async def _budget_policies_cached(self, *, force: bool = False, key: str | None = None) -> list:
+        pinned = self._api_key if key is None else key
         now = time.monotonic()
         cache = self._budgets_cache
         if (
             not force
             and cache is not None
-            and cache[1] == self._api_key
+            and cache[1] == pinned
             and now - cache[0] < BUDGET_CACHE_SECONDS
         ):
             return cache[2]
-        key = self._api_key
         gen = self._bump_generation("_budgets_gen")
-        raw = await api_get(CONSOLE_BUDGET_POLICIES, key)
+        raw = await api_get(CONSOLE_BUDGET_POLICIES, pinned)
         if isinstance(raw, list):
             policies = raw
         elif isinstance(raw, Mapping) and isinstance(raw.get("items"), list):
             policies = raw["items"]
         else:
             raise ValueError("预算接口返回的数据格式异常")
-        if gen == self._budgets_gen and key == self._api_key:
-            self._budgets_cache = (time.monotonic(), key, policies)
+        if gen == self._budgets_gen and pinned == self._api_key:
+            self._budgets_cache = (time.monotonic(), pinned, policies)
+            self._budget_result_cache = None
         return policies
 
-    async def _members_cached(self, *, force: bool = False) -> dict:
+    async def _members_cached(self, *, force: bool = False, key: str | None = None) -> dict:
+        pinned = self._api_key if key is None else key
         now = time.monotonic()
         cache = self._members_cache
         if (
             not force
             and cache is not None
-            and cache[1] == self._api_key
+            and cache[1] == pinned
             and now - cache[0] < MEMBERS_CACHE_SECONDS
         ):
             return cache[2]
-        key = self._api_key
         gen = self._bump_generation("_members_gen")
         members: dict = {}
         cursor = None
@@ -1117,7 +1136,7 @@ class OpenCodeProviderPlugin(Star):
             url = f"{CONSOLE_MEMBERS}?limit=100"
             if cursor:
                 url += f"&cursor={quote(cursor, safe='')}"
-            page = await api_get(url, key)
+            page = await api_get(url, pinned)
             members.update(members_payload(page))
             cursor = page.get("next_cursor") if isinstance(page, Mapping) else None
             if not isinstance(cursor, str) or not cursor:
@@ -1125,9 +1144,67 @@ class OpenCodeProviderPlugin(Star):
         else:
             if isinstance(cursor, str) and cursor:
                 raise ValueError("成员数量超过分页上限（1000），无法完整计算标签分组预算")
-        if gen == self._members_gen and key == self._api_key:
-            self._members_cache = (time.monotonic(), key, members)
+        if gen == self._members_gen and pinned == self._api_key:
+            self._members_cache = (time.monotonic(), pinned, members)
+            self._budget_result_cache = None
         return members
+
+    async def _usage_summary_cached(
+        self, rows: list, range_key: str, fetched_at: str, *, force: bool = False
+    ) -> dict:
+        """Aggregate export rows off the event loop and reuse the result."""
+        today = datetime.now(timezone.utc).date().isoformat()
+        cache_key = (fetched_at, range_key, today)
+        if not force:
+            cached = self._summary_cache.get(cache_key)
+            if cached is not None:
+                return cached
+        summary = await asyncio.to_thread(summarize_usage, rows, range_key)
+        if len(self._summary_cache) >= SUMMARY_CACHE_MAX:
+            self._summary_cache.clear()
+        self._summary_cache[cache_key] = summary
+        return summary
+
+    async def _budget_result_cached(
+        self,
+        policies: list,
+        rows,
+        members,
+        *,
+        key: str,
+        fetched_at: str | None,
+        force: bool = False,
+    ) -> dict:
+        """Run the CPU-heavy budget aggregation in a worker and cache it.
+
+        The cache key covers the credential and every upstream snapshot; the
+        entry expires at the next UTC midnight or ``endsAt`` transition so day
+        rollover and expiry are never stale by more than the TTL.
+        """
+        today = datetime.now(timezone.utc).date().isoformat()
+        cache_key = (
+            key,
+            fetched_at,
+            self._budgets_gen,
+            self._members_gen,
+            members is None,
+            today,
+        )
+        now = time.monotonic()
+        cache = self._budget_result_cache
+        if not force and cache is not None and cache[0] > now and cache[1] == cache_key:
+            return cache[2]
+        data = await asyncio.to_thread(budgets_payload, policies, rows, members=members)
+        try:
+            boundary = budget_next_boundary(policies)
+        except Exception:  # noqa: BLE001 - caching must never break the response
+            boundary = 0.0
+        ttl = min(BUDGET_RESULT_CACHE_SECONDS, boundary)
+        if ttl > 0.5:
+            self._budget_result_cache = (time.monotonic() + ttl, cache_key, data)
+        else:
+            self._budget_result_cache = None
+        return data
 
     async def page_usage(self):
         """Return normalized quota windows for the WebUI dashboard.
@@ -1140,46 +1217,53 @@ class OpenCodeProviderPlugin(Star):
         denied = self._require_caller()
         if denied is not None:
             return denied
-        if not self._api_key:
+        key = self._api_key
+        if not key:
             return error_response("请先在插件配置填写 OpenCode API Key")
-        try:
-            payload = await self._usage_windows_cached()
-        except Exception as exc:  # noqa: BLE001 - surface a friendly error
-            logger.debug(
-                "OpenCode Provider: usage query failed: %s",
-                _redact(str(exc), self._api_key),
-            )
-            return error_response("用量查询失败：" + _friendly_error(exc), status_code=502)
-        return json_response(payload)
+        for _ in range(2):
+            try:
+                payload = await self._usage_windows_cached(key=key)
+            except Exception as exc:  # noqa: BLE001 - surface a friendly error
+                if self._api_key != key:
+                    key = self._api_key
+                    if not key:
+                        return error_response(
+                            "API Key 在请求期间被修改或清除，请刷新后重试", status_code=409
+                        )
+                    continue
+                logger.debug(
+                    "OpenCode Provider: usage query failed: %s",
+                    _redact(str(exc), key),
+                )
+                return error_response("用量查询失败：" + _friendly_error(exc), status_code=502)
+            if self._api_key == key:
+                return json_response(payload)
+            key = self._api_key
+            if not key:
+                return error_response(
+                    "API Key 在请求期间被修改或清除，请刷新后重试", status_code=409
+                )
+        return error_response("API Key 在请求期间发生变化，请刷新后重试", status_code=409)
 
-    async def page_dashboard(self):
-        """Aggregate OpenCode Go quota, workspace, models, usage and budgets."""
-        if not WEB_API_AVAILABLE:
-            return None
-        denied = self._require_caller()
-        if denied is not None:
-            return denied
-        if not self._api_key:
-            return error_response("请先在插件配置填写 OpenCode API Key")
-        range_key = self._query("range", "7d")
-        if range_key not in USAGE_RANGE_DAYS:
-            range_key = "7d"
-        force = self._query("refresh", "0").lower() in ("1", "true", "yes")
+    async def _build_dashboard(self, range_key: str, force: bool, key: str) -> dict:
+        """Build one dashboard snapshot using only the pinned credential."""
         warnings: list[str] = []
 
         # 1) Go quota windows (required for the primary cards).
         try:
-            usage = await self._usage_windows_cached(force=force)
+            usage = await self._usage_windows_cached(force=force, key=key)
         except Exception as exc:  # noqa: BLE001
-            logger.debug(
-                "OpenCode Provider: usage query failed: %s", _redact(str(exc), self._api_key)
-            )
+            logger.debug("OpenCode Provider: usage query failed: %s", _redact(str(exc), key))
             usage = {"windows": [], "usable": False, "reason": _friendly_error(exc)}
             warnings.append("额度窗口：" + usage["reason"])
 
         # 2) Workspace / credential (optional header + permission hints).
         try:
-            account = {**await self._account_cached(force=force), "available": True, "reason": None}
+            account = {
+                **await self._account_cached(force=force, key=key),
+                "available": True,
+                "reason": None,
+            }
         except Exception as exc:  # noqa: BLE001
             account = {"available": False, "reason": _friendly_error(exc)}
             warnings.append("工作区信息：" + account["reason"])
@@ -1204,6 +1288,7 @@ class OpenCodeProviderPlugin(Star):
 
         # 4) Workspace usage export (admin / service-account keys only).
         rows = None
+        export_fetched_at = None
         export = {
             "available": False,
             "range": range_key,
@@ -1224,8 +1309,11 @@ class OpenCodeProviderPlugin(Star):
             warnings.append("用量导出：" + export["reason"])
         else:
             try:
-                rows, exported_at = await self._export_rows_cached(force=force)
-                summary = summarize_usage(rows, range_key)
+                rows, exported_at = await self._export_rows_cached(force=force, key=key)
+                export_fetched_at = exported_at
+                summary = await self._usage_summary_cached(
+                    rows, range_key, exported_at, force=force
+                )
                 export = {**summary, "available": True, "fetched_at": exported_at, "reason": None}
             except Exception as exc:  # noqa: BLE001
                 export["reason"] = _export_error(exc)
@@ -1251,7 +1339,7 @@ class OpenCodeProviderPlugin(Star):
             warnings.append("预算：" + budgets["reason"])
         else:
             try:
-                policies = await self._budget_policies_cached(force=force)
+                policies = await self._budget_policies_cached(force=force, key=key)
                 members = None
                 need_members = any(
                     isinstance(p, Mapping)
@@ -1265,10 +1353,17 @@ class OpenCodeProviderPlugin(Star):
                     )
                     if can_members is not False:
                         try:
-                            members = await self._members_cached(force=force)
+                            members = await self._members_cached(force=force, key=key)
                         except Exception as exc:  # noqa: BLE001
                             warnings.append("成员标签：" + _friendly_error(exc))
-                data = budgets_payload(policies, rows, members=members)
+                data = await self._budget_result_cached(
+                    policies,
+                    rows,
+                    members,
+                    key=key,
+                    fetched_at=export_fetched_at,
+                    force=force,
+                )
                 budgets = {"available": True, **data, "reason": None}
                 if rows is None:
                     warnings.append("预算：已显示规则，但缺少可用的用量导出数据，未计算已用金额")
@@ -1276,18 +1371,44 @@ class OpenCodeProviderPlugin(Star):
                 budgets["reason"] = _budgets_error(exc)
                 warnings.append("预算：" + budgets["reason"])
 
-        return json_response(
-            {
-                "generated_at": _utc_now_iso(),
-                "range": range_key,
-                "usage": usage,
-                "account": account,
-                "models": models,
-                "usage_export": export,
-                "budgets": budgets,
-                "warnings": warnings,
-            }
-        )
+        return {
+            "generated_at": _utc_now_iso(),
+            "range": range_key,
+            "usage": usage,
+            "account": account,
+            "models": models,
+            "usage_export": export,
+            "budgets": budgets,
+            "warnings": warnings,
+        }
+
+    async def page_dashboard(self):
+        """Aggregate OpenCode Go quota, workspace, models, usage and budgets."""
+        if not WEB_API_AVAILABLE:
+            return None
+        denied = self._require_caller()
+        if denied is not None:
+            return denied
+        key = self._api_key
+        if not key:
+            return error_response("请先在插件配置填写 OpenCode API Key")
+        range_key = self._query("range", "7d")
+        if range_key not in USAGE_RANGE_DAYS:
+            range_key = "7d"
+        force = self._query("refresh", "0").lower() in ("1", "true", "yes")
+        # Pin one credential for the entire aggregation: if the key changes
+        # while fetching, discard that snapshot and retry once with the new key
+        # (never combine two workspaces in one response).
+        for _ in range(2):
+            payload = await self._build_dashboard(range_key, force, key)
+            if self._api_key == key:
+                return json_response(payload)
+            key = self._api_key
+            if not key:
+                return error_response(
+                    "API Key 在请求期间被修改或清除，请刷新后重试", status_code=409
+                )
+        return error_response("API Key 在请求期间发生变化，请刷新后重试", status_code=409)
 
     # ---------------------------------------------------------------- commands
     @staticmethod

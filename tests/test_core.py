@@ -12,6 +12,7 @@ from astrbot_plugin_opencode_provider.core import (
     account_can,
     account_payload,
     available_models,
+    budget_next_boundary,
     budgets_payload,
     go_models_payload,
     make_config,
@@ -722,6 +723,37 @@ class CoreTest(unittest.TestCase):
             now=datetime(2026, 12, 16, 0, 1, tzinfo=timezone.utc),
         )
         self.assertTrue(bare_next_day["policies"][0]["rules"][0]["expired"])
+
+    def test_budget_next_boundary(self):
+        noon = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+        # No policies: next UTC midnight (12 hours away).
+        self.assertAlmostEqual(budget_next_boundary([], now=noon), 43200.0)
+        # A timestamp endsAt sooner than midnight wins.
+        ts_policy = [
+            {
+                "rules": [
+                    {"kind": "budget", "endsAt": "2026-12-15T12:30:00.000Z"},
+                ]
+            }
+        ]
+        self.assertAlmostEqual(budget_next_boundary(ts_policy, now=noon), 1800.0)
+        # A bare date expires at the end of that UTC day; earlier than midnight.
+        bare_policy = [{"rules": [{"kind": "budget", "endsAt": "2026-12-15"}]}]
+        self.assertAlmostEqual(budget_next_boundary(bare_policy, now=noon), 43200.0)
+        # Past/unparseable endsAt values fall back to midnight.
+        stale = [
+            {
+                "rules": [
+                    {"kind": "budget", "endsAt": "2026-12-01"},
+                    {"kind": "budget", "endsAt": "not-a-date"},
+                    {"kind": "budget", "endsAt": "2026-12-15T00:00:00Z"},
+                ]
+            }
+        ]
+        self.assertAlmostEqual(budget_next_boundary(stale, now=noon), 43200.0)
+        # Just before UTC midnight the boundary shrinks to seconds.
+        late = datetime(2026, 12, 15, 23, 59, 50, tzinfo=timezone.utc)
+        self.assertAlmostEqual(budget_next_boundary([], now=late), 10.0)
 
     def test_metadata_and_user_agent_version_agree(self):
         metadata = pathlib.Path(__file__).resolve().parents[1] / "metadata.yaml"

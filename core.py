@@ -912,6 +912,57 @@ def _budget_expired(ends_at, *, today: date, now: datetime) -> bool:
     return now >= instant.astimezone(timezone.utc)
 
 
+def budget_next_boundary(policies, now=None) -> float:
+    """Seconds until the next time a budget aggregation result can change.
+
+    Budget outputs depend on the UTC day/month rollover and on ``endsAt``
+    transitions (timestamp instant or the end of a bare UTC date).  Returns the
+    smallest positive number of seconds until such a boundary (at most until the
+    next UTC midnight), or ``0.0`` when no reliable value is available.
+    """
+    if not isinstance(policies, list):
+        return 0.0
+    current = _utc_now(now)
+    midnight = datetime(current.year, current.month, current.day, tzinfo=timezone.utc) + timedelta(
+        days=1
+    )
+    best = (midnight - current).total_seconds()
+    for policy in policies:
+        if not isinstance(policy, Mapping):
+            continue
+        rules = policy.get("rules") if isinstance(policy.get("rules"), list) else []
+        for rule in rules:
+            if not isinstance(rule, Mapping):
+                continue
+            ends_at = rule.get("endsAt")
+            if not isinstance(ends_at, str) or not ends_at.strip():
+                continue
+            text = ends_at.strip()
+            boundary = None
+            if _DATE_RE.fullmatch(text):
+                try:
+                    day = date.fromisoformat(text)
+                except ValueError:
+                    continue
+                boundary = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(
+                    days=1
+                )
+            else:
+                try:
+                    instant = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if instant.tzinfo is None:
+                    instant = instant.replace(tzinfo=timezone.utc)
+                boundary = instant.astimezone(timezone.utc)
+            if boundary is None:
+                continue
+            delta = (boundary - current).total_seconds()
+            if delta > 0:
+                best = min(best, delta)
+    return max(0.0, round(best, 3))
+
+
 def budgets_payload(policies, rows, members=None, today=None, now=None) -> dict:
     """Summarize budget policies and best-effort month/day spend from export rows.
 

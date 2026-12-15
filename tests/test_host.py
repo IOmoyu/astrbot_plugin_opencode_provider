@@ -8,6 +8,7 @@ Host-independent policy tests live in ``test_core.py``.
 import asyncio
 import copy
 import json
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -1154,6 +1155,217 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             await plugin_main.api_get_csv("https://opencode.ai/export", "k")
         self.assertEqual(failed.exception.status, 429)
         self.assertEqual(failed.exception.retry_after, "7")
+
+    async def test_dashboard_pins_credential_across_key_rotation(self):
+        manager = _make_manager()
+        self._reset()
+        conf = dict(BASE_CONF, enable_zen=False)
+        plugin, _, stats = _make_plugin(manager, conf)
+
+        account_a = copy.deepcopy(ACCOUNT_FIXTURE)
+        account_a["scopes"] = ["usage:read", "budgets:read", "members:read"]
+        account_b = copy.deepcopy(account_a)
+        account_b["workspace"]["name"] = "Workspace B"
+        budgets_a = [
+            {
+                "id": "pa",
+                "audience": {"mode": "workspace"},
+                "rules": [
+                    {
+                        "kind": "budget",
+                        "limitDollars": 100,
+                        "period": "month",
+                        "scope": "combined",
+                        "per": "set",
+                        "selector": {},
+                    }
+                ],
+            }
+        ]
+        budgets_b = [
+            {
+                "id": "pb",
+                "audience": {"mode": "workspace"},
+                "rules": [
+                    {
+                        "kind": "budget",
+                        "limitDollars": 10,
+                        "period": "month",
+                        "scope": "combined",
+                        "per": "set",
+                        "selector": {},
+                    }
+                ],
+            }
+        ]
+        members = {"items": [{"id": "user_a", "name": "Ada", "tags": ["platform"]}], "total": 1}
+        today = datetime.now(timezone.utc).date()
+        yday = max(today - timedelta(days=1), today.replace(day=1)).isoformat()
+        tday = today.isoformat()
+        header = (
+            "day,user_type,user_id,user_name,provider,model,requests,input_tokens,"
+            "output_tokens,cache_read_tokens,cache_write_5m_tokens,"
+            "cache_write_1h_tokens,cost_micro_cents,cost_usd"
+        )
+
+        def csv_for(key):
+            if key == "key-b":
+                rows = [f"{tday},member,user_b,Bee,opencode,model-b,3,300,60,0,0,0,750000000,7.50"]
+            else:
+                rows = [
+                    f"{yday},member,user_a,Ada,opencode-go,model-a,10,1000,200,0,0,0,150000000,1.50"
+                ]
+            return "\r\n".join([header, *rows]) + "\r\n"
+
+        gate = asyncio.Event()
+        export_started = asyncio.Event()
+        keys_seen: list[str] = []
+
+        async def fake_api_get(url, key=None):
+            keys_seen.append(key)
+            if url == CONSOLE_ME:
+                return account_b if key == "key-b" else account_a
+            if url == GO_MODELS:
+                return GO_MODELS_FIXTURE
+            if url == CONSOLE_BUDGET_POLICIES:
+                return budgets_b if key == "key-b" else budgets_a
+            if url.startswith(CONSOLE_MEMBERS):
+                return members
+            raise AssertionError(f"unexpected api_get {url}")
+
+        async def fake_csv(url, key):
+            if key == "key-a":
+                export_started.set()
+                await gate.wait()
+            return csv_for(key)
+
+        async def usage_get(url):
+            return USAGE_FIXTURE
+
+        plugin.config["api_key"] = "key-a"
+        plugin._get = usage_get
+        plugin._usage_cache = None
+        request = SimpleNamespace(query={}, username="admin")
+        with (
+            patch.object(plugin_main, "api_get", fake_api_get),
+            patch.object(plugin_main, "api_get_csv", fake_csv),
+            patch.object(plugin_main, "request", request),
+            patch.object(plugin_main, "budget_next_boundary", lambda *a, **k: 300.0),
+        ):
+            task = asyncio.create_task(plugin.page_dashboard())
+            await asyncio.wait_for(export_started.wait(), timeout=2)
+            # Rotate the credential while the first workspace export is in flight.
+            plugin.config["api_key"] = "key-b"
+            gate.set()
+            response = await asyncio.wait_for(task, timeout=3)
+
+        self.assertEqual(response.status_code, 200)
+        body = json.loads(response.body)
+        decoded = response.body.decode("utf-8")
+        # The response must describe workspace B only, never a mix of A's rows
+        # with B's policies.
+        self.assertEqual(body["account"]["workspace"]["name"], "Workspace B")
+        self.assertAlmostEqual(body["usage_export"]["totals"]["cost_usd"], 7.5)
+        self.assertEqual(body["usage_export"]["totals"]["requests"], 3)
+        rule = body["budgets"]["policies"][0]["rules"][0]
+        self.assertEqual(rule["limit"], 10.0)
+        self.assertAlmostEqual(rule["spent"], 7.5)
+        self.assertNotIn("Acme Inc.", decoded)
+        self.assertNotIn("model-a", decoded)
+        self.assertIn("key-a", keys_seen)
+        self.assertIn("key-b", keys_seen)
+        # Only the new credential's snapshot remains cached.
+        self.assertEqual(plugin._account_cache[1], "key-b")
+        self.assertEqual(plugin._export_cache[1], "key-b")
+        self.assertEqual(plugin._budgets_cache[1], "key-b")
+        self.assertEqual(plugin._budget_result_cache[1][0], "key-b")
+        await plugin.terminate()
+        self.assertEqual(stats["routes"], [])
+
+    async def test_dashboard_offloads_and_caches_aggregation(self):
+        manager = _make_manager()
+        self._reset()
+        conf = dict(BASE_CONF, enable_zen=False)
+        plugin, _, stats = _make_plugin(manager, conf)
+        account = copy.deepcopy(ACCOUNT_FIXTURE)
+        account["scopes"] = ["usage:read", "budgets:read", "members:read"]
+
+        async def fake_api_get(url, key=None):
+            if url == CONSOLE_ME:
+                return account
+            if url == GO_MODELS:
+                return GO_MODELS_FIXTURE
+            if url == CONSOLE_BUDGET_POLICIES:
+                return BUDGETS_FIXTURE
+            if url.startswith(CONSOLE_MEMBERS):
+                return MEMBERS_FIXTURE
+            raise AssertionError(f"unexpected api_get {url}")
+
+        async def fake_csv(url, key):
+            return self._usage_csv_for_today()
+
+        async def usage_get(url):
+            return USAGE_FIXTURE
+
+        plugin._get = usage_get
+        plugin._usage_cache = None
+        original_budgets = plugin_main.budgets_payload
+        original_summary = plugin_main.summarize_usage
+        calls = {"budgets": 0, "summary": 0}
+
+        def slow_budgets(*args, **kwargs):
+            calls["budgets"] += 1
+            time.sleep(0.15)
+            return original_budgets(*args, **kwargs)
+
+        def counting_summary(*args, **kwargs):
+            calls["summary"] += 1
+            return original_summary(*args, **kwargs)
+
+        ticks = 0
+        stop = False
+
+        async def ticker():
+            nonlocal ticks
+            while not stop:
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        query: dict = {}
+        request = SimpleNamespace(query=query, username="admin")
+        with (
+            patch.object(plugin_main, "api_get", fake_api_get),
+            patch.object(plugin_main, "api_get_csv", fake_csv),
+            patch.object(plugin_main, "request", request),
+            patch.object(plugin_main, "budgets_payload", slow_budgets),
+            patch.object(plugin_main, "summarize_usage", counting_summary),
+            patch.object(plugin_main, "budget_next_boundary", lambda *a, **k: 300.0),
+        ):
+            ticker_task = asyncio.create_task(ticker())
+            first = json.loads((await plugin.page_dashboard()).body)
+            stop = True
+            await ticker_task
+            self.assertTrue(first["budgets"]["available"])
+            self.assertTrue(first["usage_export"]["available"])
+            self.assertEqual(calls["budgets"], 1)
+            self.assertEqual(calls["summary"], 1)
+            # The sleep inside the aggregation ran in a worker thread: the event
+            # loop kept servicing this ticker instead of blocking.
+            self.assertGreater(ticks, 3)
+
+            # Cached upstream snapshots + derived aggregates: no recomputation.
+            second = json.loads((await plugin.page_dashboard()).body)
+            self.assertEqual(calls["budgets"], 1)
+            self.assertEqual(calls["summary"], 1)
+            self.assertTrue(second["usage"]["cached"])
+
+            # Manual refresh bypasses the derived caches too.
+            query["refresh"] = "1"
+            await plugin.page_dashboard()
+            self.assertEqual(calls["budgets"], 2)
+            self.assertEqual(calls["summary"], 2)
+        await plugin.terminate()
+        self.assertEqual(stats["routes"], [])
 
     async def test_api_get_accepts_json_arrays(self):
         class FakeResponse:
