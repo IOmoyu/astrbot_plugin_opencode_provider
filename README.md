@@ -57,27 +57,33 @@ AstrBot 4.30+ 的插件可视化视图规范下，插件自带一个独立页面
 | 区块 | 展示内容 | 数据来源 / 权限 |
 |---|---|---|
 | **额度窗口** | 5 小时 / 每周 / 每月已用百分比、重置倒计时、`已限流` 标记；右上角状态点（绿/橙≥70%/红≥90% 或超预算） | `GET /inference/go/v1/usage`（Go Key 即可） |
-| **用量概览** | 近 7 / 30 天的请求数、输入/输出 token、估算成本；每日趋势柱状图；Top 模型（成本或请求占比，含供应商） | `GET /console/api/v2/usage/export?range=90d`，需要 `usage:read` 且为所有者/管理员或服务账号；普通成员 Key 会 403 |
-| **模型月额度** | 已配置 Go 模型的月额度（按 Go / Go Plus / Go Teams 切换查看）、上下文、输入/输出价、`免费` / `地区受限` / `训练数据` / `零数据保留` / `不支持工具` 标签 | 公开的 `GET /inference/go/v1/models`（`go.monthly_usage` 等字段） |
-| **预算** | 每个预算策略的受众、额度、周期、合并/每人/按模型、已用与占比、最高消耗对象；选择器含供应商/价格或缺少成员标签权限时只展示规则并说明 | `GET /console/api/v2/budget-policies`（`budgets:read`）+ 用量导出聚合；`members:read` 用于标签受众 |
-| **工作区信息** | 工作区名、Key 类型（个人 Key / 服务账号）、角色（所有者/管理员/成员） | `GET /console/api/v2/me`（任意有效 Key） |
+| **用量概览** | 近 7 / 30 天的请求数、输入/输出 token、缓存读/写 token、估算成本；每日趋势柱状图；Top 模型（成本或请求占比，含供应商） | `GET /console/api/v2/usage/export?range=90d`，需要 `usage:read` 且为所有者/管理员或服务账号；普通成员 Key 会 403 |
+| **模型月额度** | 已配置 Go 模型的月额度（按 Go / Go Plus / Go Teams 切换查看）、上下文、输入/输出价、`免费` / `地区受限` / `训练数据` / `零数据保留` / `不支持工具` 标签；目录未收录或缺少元数据的模型显示为未知（`—` / `目录未找到`） | 公开的 `GET /inference/go/v1/models`（`go.monthly_usage` 等字段） |
+| **预算** | 每个预算策略的受众、额度、周期、合并/每人/按模型、已用与占比、最高消耗对象；选择器含供应商/价格、受众类型未知、成员缺失或缺少成员标签权限时只展示规则并说明；已过期规则保留展示但不计入进度/告警 | `GET /console/api/v2/budget-policies`（`budgets:read`）+ 用量导出聚合；`members:read` 用于标签受众 |
+| **工作区信息** | 工作区名、Key 类型（个人 Key / 服务账号）、角色（所有者/管理员/成员）；不返回 Key 所有者邮箱、Key 前缀或工作区 ID | `GET /console/api/v2/me`（任意有效 Key） |
 
 说明：
 
 - 所有请求经插件 Web API（`GET /api/v1/plugins/extensions/astrbot_plugin_opencode_provider/dashboard`）在服务端完成，
-  **API Key、原始 CSV 与上游原始响应不会下发到浏览器**；任何已登录 AstrBot Dashboard 的用户都可访问
-  （展示的是聚合用量/预算与成员显示名，如 Dashboard 有多用户请控制访问权限）。插件禁用/卸载时自身 Web API
-  路由会被注销，热重载时由新实例替换。
+  **API Key、原始 CSV 与上游原始响应不会下发到浏览器**。接口由 AstrBot 的 `plugin` 作用域保护：仅已登录
+  Dashboard 的用户，或管理员创建的、带 `plugin` 权限的 AstrBot API Key 可调用；AstrBot 4.30 的 Dashboard 为
+  单管理员账号（无按用户角色），所有已登录用户均视为管理员，看板会展示工作区聚合用量/预算与成员显示名。
+  返回的账户信息不含 Key 所有者邮箱、Key 前缀或工作区 ID；如把 Dashboard/API Key 共享给他人，请自行限制访问。
+  插件禁用/卸载时仅注销属于本实例的 Web API 路由（热重载不会误删新实例路由）；注册失败会回滚并恢复旧 handler。
 - 缓存：额度窗口 30 秒、工作区/用量导出/预算 5 分钟、模型元数据 1 小时、成员标签 10 分钟；
   点「刷新数据」会绕过缓存重新拉取。页面每 60 秒自动刷新。Console API 全局限速 300 次/分钟，缓存可避免触发。
-- 权限降级：`Models only` / 非管理员 Key 只会看到「额度窗口 + 模型月额度」，用量概览与预算显示缺少 `usage:read` / `budgets:read` 的原因；`Read only` 可看用量与预算但不能调用模型，需在 Console 创建合适权限的 Key。`members:read`（Read only / Full access 自带）用于标签受众的预算计算。
+- 权限降级：`Models only` / 非管理员 Key 只会看到「额度窗口 + 模型月额度」，用量概览与预算显示缺少 `usage:read` / `budgets:read` 的原因；`Read only` 可看用量与预算但不能调用模型，需在 Console 创建合适权限的 Key。`members:read`（Read only / Full access 自带）用于标签受众的预算计算；若 Key 有 `budgets:read` 但无 `usage:read`（或导出失败），预算仍展示规则但不计算已用并提示原因。
 - **模型月额度**：订阅计划等级未由公开 API 返回，页面提供 Go / Go Plus / Go Teams 切换查看；月额度为官方
   `go.monthly_usage`（"只用该模型时覆盖的月度金额"）；价格为标价（不含高峰时段倍率与长上下文阶梯价）。
+  只有目录中明确给出 `go.monthly_usage: null` 的模型才标为免费；目录缺失或字段缺失按未知展示，不推断为免费/不支持工具。
+  模型元数据仅缓存公开目录，每次请求都会与当前配置的模型行合并，因此在原生面板增删/启停模型会即时反映。
 - **不展示**：单模型"预计可调用次数"、账户余额/充值/发票、计划等级——这些不在公开 API 中（Console 可见，页面底部有入口链接）。
 - 预算的"已用"由近 90 天用量导出在服务端聚合：`combined` 为合计；`each` 取最高对象；`per: model` 按模型分组；`only/except tags` 需 `members:read`；含 `vendors` 或 `inputPriceAtLeast` 的选择器暂不计算已用；`models` 选择器只按模型 ID 匹配（导出不含连接维度）；每日预算按今日汇总近似（官方从创建时开始计数）；成员超过 1000 人时成员标签分页会降级，标签受众预算改为提示原因，其它预算不受影响。
-- 预算已用金额按导出 `cost_usd` 聚合；Go 订阅内用量按官方计费口径可能记为 `$0`（预算主要约束余额/按量消费），页面与文档均有说明。已过 `endsAt` 的规则会显示"已过期"标记。
+- 预算已用金额按导出 `cost_usd` 聚合；Go 订阅内用量按官方计费口径可能记为 `$0`（预算主要约束余额/按量消费），页面与文档均有说明。
+- **过期与未知受众**：`endsAt` 带时间戳的按该时刻失效、裸日期按 UTC 当日结束失效；过期规则仅展示（标记"已过期"），不计算已用、不触发超预算告警。不支持的受众类型、成员列表缺失对应成员、缺 `members:read` 会分别给出具体原因，不会互相误报。无 `usage:read` 或导出失败时，已授权的预算规则仍会展示，仅标注未计算已用。
 - 未配置 API Key 或上游报错时，页面会显示对应提示（复用 `/ocusage` 的错误映射）；聊天命令 `/ocusage` 保留。
-- 本地预览：在 `views/usage/` 下运行 `python3 -m http.server`，打开 `index.html?mock=1`（`?mock=error` 查看错误态）。
+- 本地预览：在 `views/usage/` 下运行 `python3 -m http.server`，打开 `index.html?mock=1`（`?mock=error` 查看错误态）。只有显式带 `mock` 参数才会使用 mock 数据；缺少 AstrBot 页面桥接且未带 `mock` 时页面会报错，不会展示虚构数据。请求进行中切换范围或点刷新会排队，旧范围的响应不会渲染到新范围标签下。
+- 用量导出响应会校验表头与行数据：空响应、HTML/JSON 错误页、缺列或坏行会标记为不可用（而不是显示 0 用量）；导出请求流式读取并限制 16 MB。
 - 接口字段、权限与预算口径的完整对照见 [docs/opencode-usage-apis.md](docs/opencode-usage-apis.md)。
 
 ## 使用说明
@@ -117,8 +123,13 @@ AstrBot 4.30+ 的插件可视化视图规范下，插件自带一个独立页面
 | `接口不存在` | 上游 API 变更 | 更新插件 |
 | `无法连接 opencode.ai` | 网络/DNS/代理问题 | 检查出网，或检查 AstrBot 全局代理 |
 | 看板显示"额度加载失败" | Key 无效、上游限流/超时或未配置 Key | 按提示处理；`/ocusage` 可交叉验证 |
-| 用量概览/预算显示"不可用" | Key 缺 `usage:read` / `budgets:read`，或是普通成员 Key | 在 Console 使用所有者/管理员个人 Key 或 service account Key，或 Custom 勾选对应权限 |
+| 用量概览显示"不可用" | Key 缺 `usage:read`，或是普通成员 Key；导出响应异常/超限 | 在 Console 使用所有者/管理员个人 Key 或 service account Key，或 Custom 勾选对应权限；查看页面原因 |
+| 预算显示"不可用" | Key 缺 `budgets:read`，或是普通成员 Key | 使用有 Budgets › Read 的 Key |
+| 预算规则可见但"无法计算已用" | 缺 `usage:read` / 导出失败 / 标签受众缺 `members:read` / 成员列表缺少记录 / 选择器含供应商或价格条件 / 受众类型不支持 | 按页面原因处理；复杂规则以 Console 为准 |
+| 预算显示"已过期" | 规则 `endsAt` 已过，仅展示历史配置 | 正常行为；过期规则不参与进度与告警 |
+| 页面提示无法连接页面桥接 | 直接打开视图或非 AstrBot 环境；未显式加 `?mock=1` | 从插件详情页打开；本地预览请用 `index.html?mock=1` |
 | 模型月额度为空 | `go_models` 白名单为空且未启用 Go，或目录拉取失败 | 检查插件配置与网络，重载插件后刷新 |
+| 模型标记"目录未找到" | 配置的模型不在公开 Go 目录（已下线/未收录） | 在模型提供商中移除或替换该模型 |
 | 插件页看不到额度视图 | AstrBot < 4.30 或插件未重载 | 升级 AstrBot，重载插件后从插件详情页打开 |
 
 ## 开发与测试

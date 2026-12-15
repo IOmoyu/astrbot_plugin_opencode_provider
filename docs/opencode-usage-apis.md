@@ -65,6 +65,8 @@
 - 示例（2026-12 实测）：`deepseek-v4.1-flash` → `{"go":100,"go-plus":200,"go-teams":105}`；`gpt-6-luna` → `{"go":15,"go-plus":60,"go-teams":20}`；免费模型（`beam-contributor`、`subq-savant-1.4-free` 等）→ `monthly_usage: null`。
 - 月额度含义：如果整个月只用该模型，计划覆盖的消费金额；实际按共享 allowance 计算。
 - 订阅计划等级（Go / Go Plus / Go Teams）**不从公开 API 返回**；看板提供计划切换，按所选计划展示 `monthly_usage`。
+- 只有目录中明确给出 `go.monthly_usage: null` 的模型才标为免费；目录缺失或缺少 `go` 字段时，月额度/数据策略/工具能力按**未知**展示（`—` / `目录未找到`），不推断为免费或不支持工具。
+- 公开目录元数据缓存 1 小时，但每次请求都会与**当前**配置的模型行即时合并，因此原生面板增删/启停模型无需等待缓存过期。
 - 免费模型不占额度，但可能受地区或隐私设置限制（如 Beam 对中国等地区不可用；部分模型需开启训练数据授权）。
 - 模型卡片的输入/输出价为基础标价，不含高峰时段倍率与长上下文阶梯。
 
@@ -91,13 +93,14 @@
 | `cost_micro_cents` / `cost_usd` | 成本（1 USD = 100,000,000 micro-cents；`cost_usd` 十进制字符串） |
 
 - 范围包括工作区所有成员的模型请求；免费模型、成员自带 Claude Code/Codex 订阅的请求以 `$0` 计入；不含 web search 等托管服务。
-- 本插件固定请求 `range=90d` 并缓存 5 分钟：一次性支撑 7/30 天概览（服务端按 UTC 日切片，补零成每日序列、Top 模型、其他汇总）与预算月度已用。CSV 上限 16 MB，超过则拒绝解析。
+- 本插件固定请求 `range=90d` 并缓存 5 分钟：一次性支撑 7/30 天概览（服务端按 UTC 日切片，补零成每日序列、Top 模型、其他汇总）与预算月度已用。响应流式读取，CSV 上限 16 MB（超限立即中止）；空响应、HTML/JSON 错误页、缺必需列或坏行会标记为导出不可用，不会被当作 0 用量。`cache_read_tokens` 与 `cache_write_*` 在看板中分别汇总展示。
 
 ## 5. 工作区、凭证与权限
 
 `GET https://opencode.ai/console/api/v2/me`（任意有效 Key）
 
 - `workspace {id, name}`、`credential {kind: service_key|personal_key|session, service_account?, member?, key_id, key_prefix, expires_at}`、`effective_role`、`permissions`（`all` / `read` / `restricted`）、`scopes`（由预设与勾选解析出的完整列表）、`links`。
+- 插件仅保留 workspace 名称、凭证类型/标签与角色用于页头；**不**返回或展示 Key 所有者邮箱、Key 前缀、workspace ID。
 - 插件用 `scopes` 判定 `usage:read`、`budgets:read`、`members:read`：缺少时**直接跳过**对应上游请求并展示原因，而不是发请求后再报 403；`/me` 不可用时退化为按请求结果处理。
 
 Key 权限预设（官方说明）：
@@ -149,7 +152,7 @@ Key 权限预设（官方说明）：
 - `scope`：`combined`（合并上限）或 `each`（每个对象独立上限）；`per`：`set`（整套匹配消费合计）或 `model`（每个匹配模型单独上限）。
 - `selector`（可选）：`models`（连接 + 模型 ID）、`vendors`、`inputPriceAtLeast`、`includeUnknownPrice`。
 - `period`：`month`（UTC 自然月，1 日重置）或 `day`（UTC 自然日；官方从保存时开始计数，日汇总只能近似）。
-- `endsAt`：之后不再生效；已过期的策略仍会出现在列表中（本插件标记"已过期"）。
+- `endsAt`：之后不再生效；已过期的策略仍会出现在列表中（本插件标记"已过期"）。带时间戳的值按该时刻失效（`now >= endsAt`）；裸日期 `YYYY-MM-DD` 按官方语义在整个 UTC 当日有效（`today > date` 才过期）。
 - 旧版 `/api/v2/budgets/members`（含 monthly spend）已弃用，本插件不调用。
 
 本插件的预算聚合口径与降级：
@@ -159,7 +162,10 @@ Key 权限预设（官方说明）：
 | `combined` + `per: set` | 已用 = 匹配行合计；占比 = 已用 / 上限 |
 | `each` + `per: set` | 按 `user_id` 分组，取最高对象作为进度；同时显示对象数与对象名 |
 | `per: model` | 按模型（或 模型×成员）分组，取最高模型作为进度 |
-| `only`/`except` 标签 | 需要 `members:read`；成员分页超限或权限不足时只展示规则与原因 |
+| `only`/`except` 标签 | 需要 `members:read`；成员分页超限、权限不足，或用量行中的成员不在当前成员列表时只展示规则并给出具体原因（不会把缺失成员当作"无标签"） |
+| 未知/不支持的 `audience.mode` | 明确报告"不支持的受众类型"，不误报为缺少 `members:read` |
+| 已过期（`endsAt`） | 保留规则展示并标"已过期"；不计算已用、不显示超预算徽标、不参与状态点 |
+| 无 `usage:read` / 导出失败 | 仍获取并展示已授权的预算规则；已用金额标记为未计算并给出原因 |
 | `selector.models` | 仅按 `modelID` 匹配（用量导出无连接维度），页面注明近似 |
 | `selector.vendors` / `inputPriceAtLeast` | 导出无供应商/价格维度，暂不估算已用，仅展示规则与原因 |
 | `period: day` | 用今日汇总近似；注明官方从创建时计数 |
@@ -217,6 +223,10 @@ Key 权限预设（官方说明）：
 
 - `?range=7d|30d` 只影响概览聚合范围（数据仍来自同一份 90 天导出缓存）；`?refresh=1` 绕过缓存。
 - Console API 全局限速 300 次/分钟/账号，缓存避免多人刷新打满；手动刷新为单次显式绕过。
+- 各区块缓存（额度/工作区/模型目录/导出/预算/成员）按请求代次与 Key 校验后写入：Key 轮换或并发请求乱序完成时不会把旧工作区数据写进缓存。
+- 看板接口由 AstrBot `plugin` 作用域保护（Dashboard 登录或带 `plugin` 权限的 API Key）；handler 还会拒绝没有调用者身份的请求。AstrBot 4.30 Dashboard 为单管理员账号，无按用户角色，因此已登录用户均视为管理员。
+- 预算区块独立于用量导出：只要 Key 有 `budgets:read`，即使没有 `usage:read` 或导出失败也会展示规则（仅未计算已用）；预算请求失败才会整体标记不可用。
+- 前端只有显式 `?mock=1` 才使用 mock 数据；缺少页面桥接时报错。请求进行中切换范围/刷新会排队，过期范围的响应不会渲染到新标签下。
 
 ## 12. 官方文档链接
 

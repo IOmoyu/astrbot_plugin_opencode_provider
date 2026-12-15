@@ -49,18 +49,35 @@ We aim to acknowledge reports within 7 days.
   calls. Tag-audience budgets additionally require `members:read`; membership
   pagination is capped at 1000 members, beyond which tag-based budget spend is
   skipped with a reason instead of being silently truncated.
-- The page is reachable by any logged-in AstrBot Dashboard user and shows
-  workspace-aggregated usage, budget progress and member display names from the
-  usage export; it never exposes per-request prompts, the API key, raw CSV or
-  raw upstream bodies. Deployments with multiple Dashboard users should restrict
-  Dashboard access accordingly.
+- The dashboard routes are protected by AstrBot's `plugin` scope: only a
+  logged-in Dashboard session or an admin-created AstrBot API key with the
+  `plugin` scope can call them, and handlers reject requests without an
+  authenticated AstrBot caller identity. AstrBot 4.30's Dashboard has a single
+  configured administrator account (no per-user roles), so any authenticated
+  Dashboard user is effectively an admin; the page therefore treats them as
+  authorized to view workspace-aggregated usage, budget progress and member
+  display names. Deployments that share Dashboard access or plugin-scoped API
+  keys with other people should restrict access accordingly. Responses never
+  include the OpenCode key, key-owner email, key prefix, workspace ID,
+  per-request prompts, raw CSV or raw upstream bodies.
 - The plugin's Web API routes (`/usage`, `/dashboard`) are removed from
-  `context.registered_web_apis` when the plugin terminates (disable/uninstall);
-  hot reload replaces them with the new instance's handlers.
+  `context.registered_web_apis` only when the handler is bound to the
+  terminating instance: a hot reload keeps the replacement instance's handlers,
+  while disable/uninstall leaves no stale route. A partial registration failure
+  rolls back this attempt's routes and restores handlers it replaced.
+- Usage exports are streamed and rejected as soon as the 16 MB cap is exceeded
+  (including a declared `Content-Length` over the cap), and CSV bodies are
+  schema-validated; empty/HTML/malformed exports are reported as unavailable
+  instead of being cached as zero usage. Dashboard caches are generation- and
+  key-checked so key rotation or overlapping in-flight fetches cannot publish
+  stale workspace data.
 - Budget spend is an approximation derived from the usage export's `cost_usd`
   (UTC day/month rollups): Go subscription usage may be reported at $0, daily
   budgets are approximated from today's totals, `models` selectors match by
   model ID only, and selectors with vendor/price filters are not estimated.
+  Expired rules (`endsAt`) never contribute spend, over-budget badges or status;
+  unsupported audience modes and member records missing from the listing degrade
+  with explicit reasons rather than being approximated as "no tags".
 
 ## Known limitations
 
