@@ -8,7 +8,7 @@
 
 const bridge = window.AstrBotPluginView;
 const params = new URLSearchParams(window.location.search);
-const MOCK_MODE = !bridge || params.has("mock");
+const MOCK_MODE = params.has("mock");
 const MOCK_ERROR = params.get("mock") === "error";
 const AUTO_REFRESH_MS = 60 * 1000;
 const STORAGE_RANGE = "ocp.range";
@@ -45,6 +45,7 @@ const state = {
   range: safeStorageGet(STORAGE_RANGE, "7d"),
   plan: safeStorageGet(STORAGE_PLAN, "go"),
   loading: false,
+  pendingLoad: null,
 };
 
 if (!RANGE_OPTIONS.some(([value]) => value === state.range)) state.range = "7d";
@@ -226,7 +227,7 @@ function buildMock() {
   const dayCount = rangeKey === "30d" ? 30 : 7;
   const now = new Date();
   const days = [];
-  const totals = { requests: 0, input_tokens: 0, output_tokens: 0, cache_tokens: 0, cost_usd: 0 };
+  const totals = { requests: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, cache_tokens: 0, cost_usd: 0 };
   for (let i = dayCount - 1; i >= 0; i -= 1) {
     const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i));
     const day = date.toISOString().slice(0, 10);
@@ -234,13 +235,17 @@ function buildMock() {
     const requests = Math.round(138 * wave);
     const input = Math.round(214000 * wave);
     const output = Math.round(26000 * wave);
-    const cache = Math.round(115000 * wave);
+    const cacheRead = Math.round(92000 * wave);
+    const cacheWrite = Math.round(23000 * wave);
+    const cache = cacheRead + cacheWrite;
     const cost = Number((requests * 0.0024 * wave).toFixed(4));
     const row = {
       day,
       requests,
       input_tokens: input,
       output_tokens: output,
+      cache_read_tokens: cacheRead,
+      cache_write_tokens: cacheWrite,
       cache_tokens: cache,
       cost_usd: cost,
     };
@@ -248,6 +253,8 @@ function buildMock() {
     totals.requests += requests;
     totals.input_tokens += input;
     totals.output_tokens += output;
+    totals.cache_read_tokens += cacheRead;
+    totals.cache_write_tokens += cacheWrite;
     totals.cache_tokens += cache;
     totals.cost_usd += cost;
   }
@@ -264,6 +271,8 @@ function buildMock() {
     requests: Math.round(totals.requests * share),
     input_tokens: Math.round(totals.input_tokens * share),
     output_tokens: Math.round(totals.output_tokens * share),
+    cache_read_tokens: Math.round(totals.cache_read_tokens * share),
+    cache_write_tokens: Math.round(totals.cache_write_tokens * share),
     cache_tokens: Math.round(totals.cache_tokens * share),
     cost_usd: Number((totals.cost_usd * share).toFixed(4)),
     share,
@@ -286,8 +295,8 @@ function buildMock() {
     },
     account: {
       available: true,
-      workspace: { id: "org_demo", name: "Acme Inc." },
-      credential: { kind: "personal_key", label: "个人 Key · ada@example.com", key_prefix: "oc_sk_demo" },
+      workspace: { name: "Acme Inc." },
+      credential: { kind: "personal_key", label: "个人 Key" },
       effective_role: "admin",
       permissions: "full",
       scopes: ["usage:read", "budgets:read", "members:read", "models:read"],
@@ -322,6 +331,7 @@ function buildMock() {
       reason: null,
       month: new Date().toISOString().slice(0, 7),
       month_spend: monthSpend,
+      spend_available: true,
       count: 2,
       policies: [
         {
@@ -417,10 +427,12 @@ function renderStats(totals, rangeInfo) {
   clear(els.stats);
   const t = totals || { requests: 0, input_tokens: 0, output_tokens: 0, cache_tokens: 0, cost_usd: 0 };
   const dayCount = rangeInfo && rangeInfo.days ? rangeInfo.days.length : 0;
+  const cacheRead = Number(t.cache_read_tokens) || 0;
+  const cacheWrite = Number(t.cache_write_tokens) || 0;
   const defs = [
     ["请求数", fmtInt(t.requests), dayCount ? `日均 ${fmtInt(t.requests / dayCount)} 次` : ""],
-    ["输入 Tokens", fmtCompact(t.input_tokens), `缓存读取 ${fmtCompact(t.cache_tokens)}`],
-    ["输出 Tokens", fmtCompact(t.output_tokens), `共 ${fmtCompact(t.input_tokens + t.output_tokens + t.cache_tokens)} tokens`],
+    ["输入 Tokens", fmtCompact(t.input_tokens), `缓存读 ${fmtCompact(cacheRead)} · 写 ${fmtCompact(cacheWrite)}`],
+    ["输出 Tokens", fmtCompact(t.output_tokens), `共 ${fmtCompact(t.input_tokens + t.output_tokens + cacheRead + cacheWrite)} tokens`],
     ["估算成本", `$${fmtUsd(t.cost_usd)}`, `${rangeInfo ? `${rangeInfo.from} ~ ${rangeInfo.to}` : ""}`],
   ];
   for (const [label, value, sub] of defs) {
@@ -463,7 +475,7 @@ function renderChart(exportInfo) {
       `请求 ${fmtInt(day.requests)}`,
       `输入 ${fmtCompact(day.input_tokens)}`,
       `输出 ${fmtCompact(day.output_tokens)}`,
-      `缓存 ${fmtCompact(day.cache_tokens)}`,
+      `缓存读 ${fmtCompact(day.cache_read_tokens)} · 写 ${fmtCompact(day.cache_write_tokens)}`,
       `成本 $${fmtUsd(day.cost_usd)}`,
     ].join(" · ");
     col.title = detail;
@@ -567,15 +579,17 @@ function renderModels(modelsSection) {
     head.appendChild(title);
 
     const monthly = item.monthly_usage && item.monthly_usage[state.plan];
-    if (item.free) {
+    if (item.free === true) {
       head.appendChild(el("span", "ocp-model-quota is-free", "免费"));
-    } else if (typeof monthly === "number") {
+    } else if (item.free === false && typeof monthly === "number") {
       const quota = el("span", "ocp-model-quota");
       quota.append(`$${fmtLimit(monthly)}`, el("small", "", "/月"));
       quota.title = `${planLabel} 月额度 $${fmtLimit(monthly)}（按标价计的月度上限）`;
       head.appendChild(quota);
     } else {
-      head.appendChild(el("span", "ocp-model-quota", "—"));
+      const quota = el("span", "ocp-model-quota", "—");
+      quota.title = "月额度未知（目录未收录或缺少月额度元数据）";
+      head.appendChild(quota);
     }
     card.appendChild(head);
 
@@ -588,11 +602,11 @@ function renderModels(modelsSection) {
 
     const badges = el("div", "ocp-badges");
     if (item.enabled === false) badges.appendChild(el("span", "ocp-tag", "已停用"));
-    if (item.free) badges.appendChild(el("span", "ocp-tag is-free", "免费"));
+    if (item.free === true) badges.appendChild(el("span", "ocp-tag is-free", "免费"));
     if (item.known === false) badges.appendChild(el("span", "ocp-tag is-warn", "目录未找到"));
-    if (item.limited_regions) badges.appendChild(el("span", "ocp-tag is-warn", "地区受限"));
-    if (item.training) badges.appendChild(el("span", "ocp-tag is-warn", "训练数据"));
-    if (item.zdr) badges.appendChild(el("span", "ocp-tag is-ok", "零数据保留"));
+    if (item.limited_regions === true) badges.appendChild(el("span", "ocp-tag is-warn", "地区受限"));
+    if (item.training === true) badges.appendChild(el("span", "ocp-tag is-warn", "训练数据"));
+    if (item.zdr === true) badges.appendChild(el("span", "ocp-tag is-ok", "零数据保留"));
     if (item.tools === false) badges.appendChild(el("span", "ocp-tag is-danger", "不支持工具"));
     if (badges.childNodes.length) card.appendChild(badges);
     els.models.appendChild(card);
@@ -600,7 +614,7 @@ function renderModels(modelsSection) {
   const total = Number(section.catalog_total) || 0;
   const free = Number(section.free_total) || 0;
   els.modelsFootnote.textContent = total
-    ? `已配置 ${items.length} 个模型；Go 目录共 ${total} 个 chat 模型，其中 ${free} 个免费。月额度为"只用该模型时覆盖的月度金额"，实际按共享 allowance 计算；订阅计划未由公开 API 返回，可切换计划查看；价格为标价（不含高峰时段倍率/长上下文阶梯）。`
+    ? `已配置 ${items.length} 个模型；Go 目录共 ${total} 个 chat 模型，其中 ${free} 个免费。月额度为"只用该模型时覆盖的月度金额"，实际按共享 allowance 计算；订阅计划未由公开 API 返回，可切换计划查看；价格为标价（不含高峰时段倍率/长上下文阶梯）。目录缺失或字段缺失的模型显示为"未知（—）"，不按免费处理。`
     : "";
 }
 
@@ -623,7 +637,10 @@ function renderBudgets(budgets) {
     return;
   }
   hideEmpty(els.budgetsEmpty);
-  els.budgetsMeta.textContent = `本月已用 $${fmtUsd(b.month_spend)} · ${Number(b.count) || 0} 条预算规则`;
+  els.budgetsMeta.textContent =
+    b.spend_available === false
+      ? `${Number(b.count) || 0} 条预算规则 · 缺少用量导出，未计算已用`
+      : `本月已用 $${fmtUsd(b.month_spend)} · ${Number(b.count) || 0} 条预算规则`;
   const policies = Array.isArray(b.policies) ? b.policies : [];
   els.budgetsFootnote.hidden = !policies.length;
   if (!policies.length) {
@@ -637,13 +654,23 @@ function renderBudgets(budgets) {
       const titleWrap = el("div", "ocp-budget-title-wrap");
       const audience = (policy.audience && policy.audience.label) || "预算";
       titleWrap.appendChild(el("h4", "ocp-budget-title", audience));
-      titleWrap.appendChild(el("span", "ocp-budget-sub", budgetScopeLabel(rule)));
+      titleWrap.appendChild(
+        el("span", "ocp-budget-sub", budgetScopeLabel(rule) + (rule.expired ? " · 已过期（不再生效）" : ""))
+      );
       head.appendChild(titleWrap);
       const amount = el("span", "ocp-budget-amount", `$${fmtLimit(rule.limit)}${rule.period === "day" ? "/日" : "/月"}`);
       head.appendChild(amount);
       card.appendChild(head);
 
-      if (rule.reason) {
+      if (rule.expired) {
+        const parts = [rule.reason || "预算已过期（endsAt 已过），不再生效"];
+        if (rule.selector && rule.selector.text && rule.selector.text !== "全部消费") {
+          parts.push(`范围：${rule.selector.text}`);
+        }
+        if (rule.note) parts.push(rule.note);
+        if (rule.ends_at) parts.push(`截止 ${String(rule.ends_at).slice(0, 10)}`);
+        card.appendChild(el("p", "ocp-budget-reason", parts.join(" · ")));
+      } else if (rule.reason) {
         card.appendChild(el("p", "ocp-budget-reason", `无法计算已用：${rule.reason}`));
       } else {
         const ratio = rule.ratio;
@@ -669,9 +696,6 @@ function renderBudgets(budgets) {
         if (rule.within === false) {
           right.appendChild(el("span", "ocp-badge", "已超预算"));
         }
-        if (rule.expired) {
-          right.appendChild(el("span", "ocp-tag is-warn", "已过期"));
-        }
         meta.appendChild(right);
         card.appendChild(meta);
 
@@ -681,7 +705,6 @@ function renderBudgets(budgets) {
           notes.push(`范围：${rule.selector.text}${approxNote}`);
         }
         if (rule.approx) notes.push("每日预算按今日导出汇总近似（官方从创建时开始计数）");
-        if (rule.expired) notes.push("预算已过 endsAt，当前不再生效（仅展示配置）");
         if (rule.note) notes.push(rule.note);
         if (rule.ends_at) notes.push(`截止 ${String(rule.ends_at).slice(0, 10)}`);
         if (notes.length) card.appendChild(el("p", "ocp-budget-note", notes.join(" · ")));
@@ -709,6 +732,7 @@ function computeStatus(data) {
   else if (windows.some((w) => (Number(w.percent) || 0) >= 70) && kind === "ok") kind = "warn";
   for (const policy of (data.budgets && data.budgets.policies) || []) {
     for (const rule of policy.rules || []) {
+      if (rule.expired) continue;
       if (rule.within === false) kind = "danger";
       else if (typeof rule.ratio === "number" && rule.ratio >= 0.7 && kind === "ok") kind = "warn";
     }
@@ -728,7 +752,13 @@ function render(data) {
 
 /* ---------------------------------------------------------------- loading */
 async function load(force) {
-  if (state.loading) return;
+  if (state.loading) {
+    // Remember the latest intent: a range change or refresh happened mid-flight.
+    state.pendingLoad = {
+      force: Boolean((state.pendingLoad && state.pendingLoad.force) || force),
+    };
+    return;
+  }
   state.loading = true;
   els.refresh.disabled = true;
   els.refresh.textContent = "刷新中…";
@@ -737,6 +767,8 @@ async function load(force) {
     els.updated.textContent = "加载中…";
     setStatus("idle");
   }
+  const requestRange = state.range;
+  let stale = false;
   try {
     let data;
     if (MOCK_MODE) {
@@ -745,21 +777,37 @@ async function load(force) {
       data = buildMock();
     } else {
       data = await bridge.apiGet("dashboard", {
-        range: state.range,
+        range: requestRange,
         refresh: force ? 1 : 0,
       });
     }
     if (!data || typeof data !== "object") throw new Error("返回数据格式异常");
-    state.data = data;
-    render(data);
+    if (requestRange !== state.range) {
+      // The user picked another range while this request was in flight; do not
+      // render the old range under the new tab. Reload below instead.
+      stale = true;
+      state.pendingLoad = state.pendingLoad || { force: false };
+    } else {
+      state.data = data;
+      render(data);
+    }
   } catch (err) {
-    setStatus("error");
-    const detail = err && err.message ? err.message : "未知错误";
-    showBanner(`额度看板加载失败：${detail}`);
+    if (requestRange === state.range) {
+      setStatus("error");
+      const detail = err && err.message ? err.message : "未知错误";
+      showBanner(`额度看板加载失败：${detail}`);
+    } else {
+      state.pendingLoad = state.pendingLoad || { force: false };
+    }
   } finally {
     state.loading = false;
     els.refresh.disabled = false;
     els.refresh.textContent = "刷新数据";
+    const pending = state.pendingLoad;
+    state.pendingLoad = null;
+    if (pending && (pending.force || state.range !== requestRange || stale)) {
+      load(pending.force);
+    }
   }
 }
 
@@ -797,7 +845,14 @@ async function init() {
   els.refresh.addEventListener("click", () => load(true));
   bindSwitches();
 
-  if (!MOCK_MODE) {
+  if (MOCK_MODE) {
+    els.sub.textContent = "本地预览（mock 数据）· 5 小时 / 每周 / 每月额度与用量";
+    applyTheme({ isDark: true });
+  } else if (!bridge) {
+    setStatus("error");
+    showBanner("无法连接到 AstrBot 页面桥接，请从 WebUI 插件页打开此视图（本地预览请显式加 ?mock=1）。");
+    return;
+  } else {
     try {
       const context = await bridge.ready();
       applyTheme(context);
@@ -810,9 +865,6 @@ async function init() {
       showBanner("无法连接到 AstrBot 页面桥接，请从 WebUI 插件页打开此视图。");
       return;
     }
-  } else if (params.has("mock")) {
-    els.sub.textContent = "本地预览（mock 数据）· 5 小时 / 每周 / 每月额度与用量";
-    applyTheme({ isDark: true });
   }
 
   await load(false);
