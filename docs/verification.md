@@ -22,13 +22,14 @@ PR #2（`feat/usage-dashboard` → `main`）全部通过：
 | Job | 内容 | 结果 |
 |---|---|---|
 | unit (py3.11 / py3.12) | `ruff check`、`ruff format --check`、`node --check views/usage/app.js`、24 core tests | ✅ |
-| integration (AstrBot v4.30.4) | 安装 AstrBot 依赖并运行 `pytest tests`（**49 tests** = 25 core + 24 host） | ✅ |
+| integration (AstrBot v4.30.4) | 安装 AstrBot 依赖并运行 `pytest tests`（**51 tests** = 25 core + 26 host） | ✅ |
 | integration (AstrBot master) | 同上，检测上游 API 漂移 | ✅ |
-| bot review | Sourcery / Codex 自动审查（首轮 25 条 + 第三轮 2 条评论均已逐条修复/回复/解决） | ✅ |
+| bot review | Sourcery / Codex 自动审查（首轮 25 条 + 复评 2 条 + 再评 2 条，共 29 条均已逐条修复/回复/解决） | ✅ |
 
 **评审反馈轮**：
 - 首轮 25 条未解决评论（Codex 9 条、Sourcery 16 条）全部处理，覆盖授权与 PII 最小化、CSV 流式限制与格式校验、缓存代次/Key 竞态、模型目录缓存与本地配置合并、预算过期/未知受众/成员缺失/无导出、路由所有权与回滚、前端范围竞态与 mock 兜底、缓存标签、未知模型元数据及测试加固。
 - 第二轮 Codex 2 条（凭据固定、聚合卸载）也已修复：整个聚合固定同一 Key（变化时重试/409）、解析与聚合移入 worker 线程并缓存派生结果（TTL 受 UTC 零点与 `endsAt` 限制）；新增凭据轮换一致性测试、事件循环不阻塞测试与 `budget_next_boundary` 单测。
+- 第三轮 Codex 2 条（派生缓存键绑定）也已修复：每次成功获取导出/策略/成员生成唯一快照标识，汇总/预算派生缓存以凭据 + 实际输入快照为键（不再依赖秒级 `fetched_at` 或可变代次计数器）；写入前校验所有输入快照仍为当前值，被取代的旧 worker 不会回填缓存。新增同秒跨 Key 汇总隔离与旧策略 worker 拒绝回填测试。
 
 - 首轮 CI 曾失败一次：`test_dashboard_api` 未在宿主配置中播种 Go 模型行，真实宿主下 `models.items` 为空（桩冒烟因走 `initialize()` 未暴露）。已改为直接播种 source/model 行，并补桩冒烟场景；修复后通过（该临时桩脚本已清理，host 测试保留）。
 

@@ -76,9 +76,13 @@ We aim to acknowledge reports within 7 days.
   workspace can never be combined with policies from another.
 - CPU-heavy aggregation (CSV parsing, usage summary and budget spend) runs in
   worker threads so large workspaces do not block AstrBot's event loop. Derived
-  aggregates are cached by credential + upstream snapshot, capped by the next
-  UTC midnight/`endsAt` transition (at most 120 s) and bypassed by explicit
-  refresh; the cache key includes the credential and snapshot generations.
+  aggregates are cached by the pinned credential + the *actual* unique snapshot
+  IDs of every input (export, policies, members) — not by second-resolution
+  timestamps or mutable generation counters — capped by the next UTC
+  midnight/`endsAt` transition (at most 120 s) and bypassed by explicit refresh.
+  A superseded worker (stale export/policy/member response or rotated key)
+  still returns its own result to its caller but never publishes it, so an old
+  workspace's aggregate cannot replace the current one for later requests.
 - Budget spend is an approximation derived from the usage export's `cost_usd`
   (UTC day/month rollups): Go subscription usage may be reported at $0, daily
   budgets are approximated from today's totals, `models` selectors match by
