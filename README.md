@@ -43,7 +43,7 @@
 | `/ocsetup` | 管理员（仅私聊） | 重新同步 OpenCode 模型目录与插件配置 |
 | `/ocusage` | 管理员（仅私聊） | 查询 Go 计划的 5 小时 / 本周 / 本月额度使用率与重置时间 |
 
-注：受 AstrBot 面板扩展能力限制，Go 额度暂通过 `/ocusage` 查询；群聊中执行只会提示改用私聊，不会输出账户信息。
+注：Go 额度也可直接在 WebUI 看板查看（见下节）；群聊中执行命令只会提示改用私聊，不会输出账户信息。
 
 ## WebUI 额度看板
 
@@ -78,6 +78,7 @@ AstrBot 4.30+ 的插件可视化视图规范下，插件自带一个独立页面
 - 预算已用金额按导出 `cost_usd` 聚合；Go 订阅内用量按官方计费口径可能记为 `$0`（预算主要约束余额/按量消费），页面与文档均有说明。已过 `endsAt` 的规则会显示"已过期"标记。
 - 未配置 API Key 或上游报错时，页面会显示对应提示（复用 `/ocusage` 的错误映射）；聊天命令 `/ocusage` 保留。
 - 本地预览：在 `views/usage/` 下运行 `python3 -m http.server`，打开 `index.html?mock=1`（`?mock=error` 查看错误态）。
+- 接口字段、权限与预算口径的完整对照见 [docs/opencode-usage-apis.md](docs/opencode-usage-apis.md)。
 
 ## 使用说明
 
@@ -133,15 +134,26 @@ python -m pytest tests/test_core.py          # 无需 AstrBot，Python 3.10+
 4.30.x 源码：把本仓库与 AstrBot 源码都加入 `PYTHONPATH`，再运行 `python -m pytest tests`。
 CI 已配置 AstrBot `v4.30.4` / `master` 两个版本的集成矩阵。
 
-前端视图在 `views/usage/`（`index.html` + `app.js` + `style.css` + `icon.svg`），不依赖构建工具或 CDN；
+前端视图在 `views/usage/`（`index.html` + `app.js` + `style.css` + `icon.svg`），不依赖构建工具或 CDN；接口与验证细节分别记录在 `docs/opencode-usage-apis.md` 与 `docs/verification.md`；
 可用本地 HTTP 服务预览：在 `views/usage/` 下运行 `python3 -m http.server`，再访问 `index.html?mock=1`
 （`?mock=error` 预览错误态；浏览器直接以 `file://` 打开会因 ES module 限制无法加载 `app.js`）。
 
 ## 参考文档
 
+项目内文档：
+
+- [OpenCode 用量与额度接口参考](docs/opencode-usage-apis.md)：看板依赖的接口、字段、权限、预算口径与边界
+- [验证记录（v0.3.0）](docs/verification.md)：本地/CI/实机验证范围与已知边界
+- [CHANGELOG](CHANGELOG.md) · [SECURITY](SECURITY.md)
+
+OpenCode 官方文档：
+
 - [OpenCode Go 文档](https://opencode.ai/docs/console/go/)
 - [OpenCode Models API](https://opencode.ai/docs/console/api/models)
 - [OpenCode Inference API](https://opencode.ai/docs/console/api/inference)
+- [Usage export API](https://opencode.ai/docs/console/api/usage-export/)
+- [Budget policies API](https://opencode.ai/docs/console/api/budget-policies/)
+- [Management API（`/me`、成员、权限）](https://opencode.ai/docs/console/api/management/)
 - [AstrBot 插件开发文档](https://docs.astrbot.app/dev/star/plugin-new.html)
 
 ## 许可与声明

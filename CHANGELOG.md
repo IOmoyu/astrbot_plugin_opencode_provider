@@ -43,6 +43,8 @@ All notable changes to this plugin are documented here.
 
 - 版本号定为 `0.3.0`；`metadata.yaml` 更新描述与视图说明；README / SECURITY 补充数据来源、
   权限矩阵、缓存、预算口径与边界。
+- 新增维护文档：`docs/opencode-usage-apis.md`（OpenCode 用量/额度接口、权限、预算口径与
+  无 API 边界）与 `docs/verification.md`（本地、CI 与 AstrBot 4.30.4 实机验证记录）。
 - 预算口径与降级在页面/文档中明确：已用金额按用量导出 `cost_usd` 聚合（Go 订阅内用量按官方
   计费口径可能记为 $0，预算主要约束余额/按量消费）；每日预算按今日汇总近似；标签受众需
   `members:read`；按模型选择器只按模型 ID 匹配（导出不含连接维度）；供应商/价格条件选择器暂不估算。
