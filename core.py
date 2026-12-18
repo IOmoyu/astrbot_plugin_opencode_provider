@@ -13,7 +13,7 @@ from collections.abc import Mapping
 
 OWNER = "IOmoyu/astrbot_plugin_opencode_provider"
 ADAPTER = "iomoyu_opencode_provider_chat"
-PLUGIN_VERSION = "0.2.0"
+PLUGIN_VERSION = "0.3.0"
 USER_AGENT = f"astrbot-opencode-provider/{PLUGIN_VERSION}"
 
 BASES = {

@@ -35,8 +35,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # v4.30.4 is the lowest supported release; master catches API drift.
-        astrbot: [v4.30.4, master]
+        # Cover both ends of the backport range, the native handoff and future drift.
+        astrbot: [v4.30.0, v4.30.4, v4.30.5, master]
     steps:
       - uses: actions/checkout@v4
         with:

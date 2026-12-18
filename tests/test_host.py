@@ -26,7 +26,7 @@ from astrbot_plugin_opencode_provider.core import (
     make_config,
 )
 from astrbot_plugin_opencode_provider.main import OpenCodeProvider, OpenCodeProviderPlugin
-from astrbot_plugin_opencode_provider.tests.test_core import CATALOG
+from astrbot_plugin_opencode_provider.tests.test_core import CATALOG as CORE_CATALOG
 
 
 def _completion_response(request: httpx.Request) -> httpx.Response:
@@ -91,6 +91,13 @@ BASE_CONF = {
 }
 
 
+# Zen still owns its adapter and cached rows; Go uses upstream's own schema.
+ZEN_CONF = {**BASE_CONF, "enable_go": False, "enable_zen": True}
+CATALOG = copy.deepcopy(CORE_CATALOG)
+paid_zen = CATALOG["opencode"]["models"]["glm-5.3"]
+CATALOG["opencode"]["models"].update({"demo-zen": paid_zen, "spare-zen": paid_zen})
+
+
 class _FakeEvent:
     def __init__(self, group_id=""):
         self._group_id = group_id
@@ -120,14 +127,14 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         astrbot_config["provider"][:] = []
         astrbot_config["provider_sources"][:] = []
 
-    async def test_lifecycle_and_real_provider(self):
+    async def test_zen_lifecycle_and_real_provider(self):
         requests = []
         manager = _make_manager()
         untouched = {"id": "untouched", "type": "openai_chat_completion", "enable": False}
         astrbot_config["provider"][:] = [untouched]
         astrbot_config["provider_sources"][:] = []
         manager.providers_config = astrbot_config["provider"]
-        conf = dict(BASE_CONF, enable_zen=True, zen_models=["glm-5.3"])
+        conf = dict(ZEN_CONF, zen_models=["glm-5.3"])
         plugin, context = _make_plugin(manager, conf)
 
         async def get(url):
@@ -140,7 +147,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             ProviderOpenAIOfficial, "_create_http_client", _mock_transport_client(requests)
         ):
             await plugin.initialize()
-            self.assertEqual(len(manager.inst_map), 4, plugin._status)
+            self.assertEqual(len(manager.inst_map), 1, plugin._status)
             self.assertIn(ADAPTER, provider_cls_map)
             self.assertTrue(
                 all(
@@ -148,31 +155,16 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
                 )
             )
             await plugin._sync()
-            self.assertEqual(len(manager.inst_map), 4)
+            self.assertEqual(len(manager.inst_map), 1)
 
-            go = manager.inst_map[make_config("go", "kimi-k3")["id"]]
             zen = manager.inst_map[make_config("zen", "glm-5.3")["id"]]
-            for cid in ("conversation-A", "conversation-B", "conversation-A"):
-                result = await go.text_chat(prompt="Explain a Python loop", conversation_id=cid)
-                self.assertEqual(result.completion_text, "mock coding response")
-            await zen.text_chat(prompt="Explain a Python loop", conversation_id="conversation-A")
-            self.assertEqual(
-                requests[0].headers["x-opencode-session"],
-                requests[2].headers["x-opencode-session"],
-            )
-            self.assertNotEqual(
-                requests[0].headers["x-opencode-session"],
-                requests[1].headers["x-opencode-session"],
-            )
+            result = await zen.text_chat(prompt="Explain a Python loop", conversation_id="topic-A")
+            self.assertEqual(result.completion_text, "mock coding response")
+            self.assertNotIn("x-opencode-session", requests[0].headers)
             self.assertNotIn("x-astrbot-conversation-id", requests[0].headers)
             self.assertEqual(requests[0].headers["user-agent"], USER_AGENT)
             self.assertEqual(
                 str(requests[0].url),
-                "https://opencode.ai/inference/go/openai/v1/chat/completions",
-            )
-            self.assertNotIn("x-opencode-session", requests[3].headers)
-            self.assertEqual(
-                str(requests[3].url),
                 "https://opencode.ai/inference/openai/v1/chat/completions",
             )
 
@@ -185,14 +177,14 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             reloaded = OpenCodeProviderPlugin(context, conf)
             reloaded._get = get
             await reloaded.initialize()
-            self.assertEqual(len(manager.inst_map), 4, reloaded._status)
+            self.assertEqual(len(manager.inst_map), 1, reloaded._status)
             await self._settle(reloaded)
             await reloaded.terminate()
 
     async def test_session_salt_survives_restart(self):
         manager = _make_manager()
         self._reset()
-        conf = dict(BASE_CONF, enable_zen=True, zen_models=["glm-5.3"])
+        conf = dict(ZEN_CONF, zen_models=["glm-5.3"])
         plugin, context = _make_plugin(manager, conf)
 
         async def get(url):
@@ -223,7 +215,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
     async def test_sync_on_startup_false_restores_models(self):
         manager = _make_manager()
         self._reset()
-        conf = dict(BASE_CONF, enable_zen=False)
+        conf = dict(ZEN_CONF)
         plugin, context = _make_plugin(manager, conf)
 
         async def get(url):
@@ -250,7 +242,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
     async def test_cold_start_restores_config_without_instances(self):
         manager = _make_manager()
         self._reset()
-        conf = dict(BASE_CONF, enable_zen=False)
+        conf = dict(ZEN_CONF)
         plugin, _ = _make_plugin(manager, conf)
 
         async def get(url):
@@ -278,7 +270,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             rows = [
                 p
                 for p in astrbot_config["provider"]
-                if p.get("provider_source_id") == SOURCE_IDS["go"]
+                if p.get("provider_source_id") == SOURCE_IDS["zen"]
             ]
             self.assertEqual(len(rows), 3, cold._status)
             self.assertIn("等待宿主加载", cold._status)
@@ -292,7 +284,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
     async def test_restore_skips_foreign_source_with_same_id(self):
         manager = _make_manager()
         self._reset()
-        conf = dict(BASE_CONF, enable_zen=False)
+        conf = dict(ZEN_CONF)
         plugin, context = _make_plugin(manager, conf)
 
         async def get(url):
@@ -312,7 +304,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             # must neither receive restored models nor be modified.
             astrbot_config["provider_sources"].append(
                 {
-                    "id": SOURCE_IDS["go"],
+                    "id": SOURCE_IDS["zen"],
                     "provider": "openai",
                     "type": "openai_chat_completion",
                     "provider_type": "chat_completion",
@@ -332,7 +324,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
                 [
                     p
                     for p in astrbot_config["provider"]
-                    if p.get("provider_source_id") == SOURCE_IDS["go"]
+                    if p.get("provider_source_id") == SOURCE_IDS["zen"]
                 ],
                 [],
             )
@@ -342,7 +334,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
     async def test_background_sync_failure_keeps_restored_models(self):
         manager = _make_manager()
         self._reset()
-        conf = dict(BASE_CONF, enable_zen=False)
+        conf = dict(ZEN_CONF)
         plugin, context = _make_plugin(manager, conf)
 
         async def get(url):
@@ -371,7 +363,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             await restarted.terminate()
 
     async def test_compat_gate_blocks_setup(self):
-        conf = dict(BASE_CONF, enable_zen=False)
+        conf = dict(ZEN_CONF)
         broken_conf = dict(conf)
         broken_conf["provider"] = []
         broken_conf["provider_sources"] = []
@@ -402,7 +394,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
         service = ProviderConfigService(
             SimpleNamespace(astrbot_config=astrbot_config, provider_manager=manager)
         )
-        conf = dict(BASE_CONF, enable_zen=False)
+        conf = dict(ZEN_CONF)
         plugin, context = _make_plugin(manager, conf)
         plugin._state_file.unlink(missing_ok=True)
 
@@ -410,7 +402,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             return CATALOG
 
         # Test migration of a v0.1.0 row and same-ID preservation.
-        old = make_config("go", "kimi-k3")
+        old = make_config("zen", "glm-5.3")
         old["provider"] = "openai"
         astrbot_config["provider"].append(old)
         with (
@@ -420,27 +412,27 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             patch("astrbot_plugin_opencode_provider.main.api_get", get),
         ):
             await plugin.initialize()
-            go_id = SOURCE_IDS["go"]
+            zen_id = SOURCE_IDS["zen"]
             schema = service.get_provider_schema()
-            self.assertEqual([row["id"] for row in schema["provider_sources"]], [go_id])
+            self.assertEqual([row["id"] for row in schema["provider_sources"]], [zen_id])
             self.assertTrue(all(not row.get("key") for row in schema["provider_sources"]))
             self.assertNotIn("mock-not-a-real-token", json.dumps(schema))
             self.assertEqual(len(schema["providers"]), 1)
-            self.assertEqual(schema["providers"][0]["provider_source_id"], go_id)
+            self.assertEqual(schema["providers"][0]["provider_source_id"], zen_id)
             self.assertEqual(schema["providers"][0]["id"], old["id"])
 
             # Exactly the dashboard's source refresh, native add model,
             # enable/disable, delete and connection test service entry points.
-            catalog = await service.list_provider_source_models(go_id)
-            self.assertEqual(catalog["models"], ["gemini-4-argon", "gpt-6-luna", "kimi-k3"])
+            catalog = await service.list_provider_source_models(zen_id)
+            self.assertEqual(catalog["models"], ["demo-zen", "glm-5.3", "spare-zen"])
             added = {
-                "id": go_id + "/gpt-6-luna",
-                "model": "gpt-6-luna",
+                "id": zen_id + "/demo-zen",
+                "model": "demo-zen",
                 "enable": True,
                 "modalities": ["text"],
                 "custom_extra_body": {},
             }
-            await service.create_provider(added, go_id)
+            await service.create_provider(added, zen_id)
             self.assertIn(added["id"], manager.inst_map)
             result = await service.test_provider(added["id"])
             self.assertEqual(result["status"], "available", result)
@@ -468,7 +460,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_whitelist_keeps_existing_configuration(self):
         manager = _make_manager()
         self._reset()
-        conf = dict(BASE_CONF, enable_zen=False)
+        conf = dict(ZEN_CONF)
         plugin, _ = _make_plugin(manager, conf)
 
         async def get(url):
@@ -484,22 +476,22 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             before = [p["id"] for p in astrbot_config["provider"]]
             self.assertEqual(len(before), 3)
 
-            plugin.config["go_models"] = ["definitely-not-a-model"]
+            plugin.config["zen_models"] = ["definitely-not-a-model"]
             with self.assertRaises(ValueError):
                 await plugin._sync()
             self.assertEqual([p["id"] for p in astrbot_config["provider"]], before)
 
             # A partially valid whitelist keeps the valid models only.
-            plugin.config["go_models"] = ["kimi-k3", "definitely-not-a-model"]
+            plugin.config["zen_models"] = ["glm-5.3", "definitely-not-a-model"]
             await plugin._sync()
             models = sorted(p["model"] for p in astrbot_config["provider"])
-            self.assertEqual(models, ["kimi-k3"])
+            self.assertEqual(models, ["glm-5.3"])
             await plugin.terminate()
 
     async def test_terminate_recovers_from_cleanup_failure(self):
         manager = _make_manager()
         self._reset()
-        conf = dict(BASE_CONF, enable_zen=False)
+        conf = dict(ZEN_CONF)
         plugin, context = _make_plugin(manager, conf)
 
         async def get(url):
@@ -535,7 +527,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
     async def test_http_guard_rejects_unexpected_requests(self):
         manager = _make_manager()
         self._reset()
-        conf = dict(BASE_CONF, enable_zen=False)
+        conf = dict(ZEN_CONF)
         plugin, _ = _make_plugin(manager, conf)
 
         async def get(url):
@@ -548,7 +540,7 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             ProviderOpenAIOfficial, "_create_http_client", _mock_transport_client([])
         ):
             await plugin.initialize()
-            provider = manager.inst_map[make_config("go", "kimi-k3")["id"]]
+            provider = manager.inst_map[make_config("zen", "glm-5.3")["id"]]
             client = provider._create_http_client({"proxy": ""})
             hook = client.event_hooks["request"][-1]
             await client.aclose()
@@ -556,14 +548,14 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
             unknown_origin = httpx.Request(
                 "POST",
                 "https://evil.example/chat/completions",
-                content=json.dumps({"model": "kimi-k3"}),
+                content=json.dumps({"model": "glm-5.3"}),
             )
             with self.assertRaises(ValueError):
                 await hook(unknown_origin)
 
             unknown_model = httpx.Request(
                 "POST",
-                BASES["go"] + "/chat/completions",
+                BASES["zen"] + "/chat/completions",
                 content=json.dumps({"model": "not-in-catalog"}),
             )
             with self.assertRaises(ValueError):
@@ -571,12 +563,12 @@ class HostTest(unittest.IsolatedAsyncioTestCase):
 
             valid = httpx.Request(
                 "POST",
-                BASES["go"] + "/chat/completions",
-                content=json.dumps({"model": "kimi-k3"}),
+                BASES["zen"] + "/chat/completions",
+                content=json.dumps({"model": "glm-5.3"}),
                 headers={"x-astrbot-conversation-id": "conversation-A"},
             )
             await hook(valid)
-            self.assertTrue(valid.headers["x-opencode-session"].startswith("astrbot-"))
+            self.assertNotIn("x-opencode-session", valid.headers)
             self.assertNotIn("x-astrbot-conversation-id", valid.headers)
             self.assertEqual(valid.headers["user-agent"], USER_AGENT)
             await plugin.terminate()

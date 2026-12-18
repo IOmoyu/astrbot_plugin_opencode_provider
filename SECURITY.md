@@ -4,6 +4,7 @@
 
 | Version | Supported |
 | :--- | :--- |
+| 0.3.x | Yes |
 | 0.2.x | Yes |
 | 0.1.x | No (please upgrade) |
 
@@ -20,19 +21,15 @@ We aim to acknowledge reports within 7 days.
 
 ## Security model and boundaries
 
-- The plugin talks **only** to `https://opencode.ai` (fixed host, port 443,
-  exact paths for model requests; catalog/usage requests do not follow
-  redirects). The model request hook also enforces the model allowlist.
-- The API key lives in the AstrBot plugin config. AstrBot's `secret: true`
-  only masks the value in the WebUI; the on-disk config is plaintext. Use a
-  dedicated, revocable key.
-- The plugin never logs the API key and never includes upstream response
-  bodies in errors. Only status codes and fixed hints are surfaced.
-- `x-opencode-session` is `HMAC-SHA256(salt, conversation id)` with a random
-  per-install salt stored in the plugin data directory. Plain hashing of a
-  potentially guessable conversation id would allow offline re-identification.
-- The plugin does not spawn processes, does not `eval`/`exec`, and does not
-  read environment variables or files outside its own data directory.
+- Legacy Zen remains on the existing plugin-managed path. Go chat uses the
+  AstrBot provider implementation or its tagged backport: AstrBot's provider
+  configuration determines chat endpoints, proxies and Go session headers.
+- Native Go stores credentials in AstrBot's provider configuration. The plugin
+  can read an eligible official Go credential for `/ocusage`; it must not reuse
+  a custom gateway credential for an OpenCode official API request. The WebUI's
+  secret field masks on-screen values but does not encrypt disk storage.
+- Usage requests use the fixed official HTTPS endpoint without redirects.
+  Configuration backups may include plaintext credentials; keep them private.
 
 ## Known limitations
 

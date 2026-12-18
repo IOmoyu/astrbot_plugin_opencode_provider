@@ -10,6 +10,7 @@ confusing ``AttributeError``/``ImportError`` halfway through ``initialize``.
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 
 
 class CompatError(RuntimeError):
@@ -83,3 +84,34 @@ def unregister_adapter(adapter: str, cls: type) -> bool:
     with contextlib.suppress(ValueError):
         provider_registry.remove(meta)
     return True
+
+
+NATIVE_GO_TYPE = "opencode_go_chat_completion"
+GO_HOST_MODULE = "astrbot.core.provider.sources.opencode_go_source"
+
+
+def go_adapter_mode(manager) -> str:
+    """Probe the host importer, including its native failure mode, before registering anything."""
+    importer = getattr(manager, "dynamic_import_provider", None)
+    if not callable(importer):
+        raise CompatError("宿主缺少供应商加载接口，未接管 Go。")
+    try:
+        available = importlib.util.find_spec(GO_HOST_MODULE) is not None
+        # Old AstrBot silently returns for unknown types. An exception on a host
+        # which knows Go is NOT permission to mask a broken upstream adapter.
+        importer(NATIVE_GO_TYPE)
+    except Exception as exc:
+        raise CompatError("宿主 Go 适配器加载失败，未注册兼容版。") from exc
+    meta = adapter_meta(NATIVE_GO_TYPE)
+    cls = getattr(meta, "cls_type", None)
+    if cls is not None and getattr(cls, "__module__", None) == GO_HOST_MODULE:
+        return "native"
+    if available:
+        raise CompatError("宿主含 Go 适配器，但注册未完成；未覆盖宿主。")
+    # Keep the backport itself lazy, so a future native-only host need not
+    # provide an old shim's dependencies and no native class is shadowed.
+    from .go_backport import ProviderOpenCodeGo
+
+    if meta is not None and cls is not ProviderOpenCodeGo:
+        raise CompatError("Go 适配器名称已被其他扩展占用；未覆盖。")
+    return "backport"

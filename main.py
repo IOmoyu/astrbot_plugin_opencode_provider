@@ -14,8 +14,11 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools
 
 from .compat import (
+    NATIVE_GO_TYPE,
+    CompatError,
     ProviderOpenAIOfficial,
     adapter_meta,
+    go_adapter_mode,
     missing_host_api,
     register_provider_adapter,
     unregister_adapter,
@@ -40,6 +43,15 @@ from .core import (
     session_id,
     source_owned,
     usage_text,
+)
+from .go_handoff import (
+    GO_CATALOG,
+    has_legacy,
+    key_list,
+    native_sources,
+    prepare,
+    source_for_usage,
+    upstream_models,
 )
 
 #: Budget for the one blocking catalog fetch allowed during first start-up.
@@ -88,25 +100,30 @@ def _friendly_error(exc: BaseException) -> str:
     return f"操作失败（{type(exc).__name__}）"
 
 
-async def api_get(url, key):
-    """GET a JSON document from the fixed OpenCode origin.
+async def api_get(url, key, *, proxy: str | None = None):
+    """GET JSON from the fixed OpenCode origin, without following redirects.
 
-    Proxy behaviour is inherited from AstrBot (process environment variables and
-    provider/model-level overrides); the auxiliary request only pins the origin,
-    refuses redirects and caps the response size, so the API key cannot be
-    redirected to an unexpected host.
+    An explicit source proxy overrides HTTPX's default environment discovery.
     """
-    async with httpx.AsyncClient(
-        timeout=REQUEST_TIMEOUT,
-        follow_redirects=False,
-    ) as client:
-        response = await client.get(
-            url,
-            headers={
-                "Authorization": "Bearer " + key,
-                "User-Agent": USER_AGENT,
-            },
-        )
+    options = {"proxy": proxy} if proxy else {}
+    try:
+        async with httpx.AsyncClient(
+            timeout=REQUEST_TIMEOUT,
+            follow_redirects=False,
+            **options,
+        ) as client:
+            response = await client.get(
+                url,
+                headers={
+                    "Authorization": "Bearer " + key,
+                    "User-Agent": USER_AGENT,
+                },
+            )
+    except (ValueError, httpx.InvalidURL, ImportError):
+        if not proxy:
+            raise
+        # Proxy parsing errors can include the configured URL or credentials.
+        raise ValueError("无法使用 Go 供应商的代理，请检查地址和协议。") from None
     if response.status_code != 200:
         raise OpenCodeHTTPError(
             response.status_code,
@@ -214,6 +231,10 @@ class OpenCodeProviderPlugin(Star):
         self._refresh_task: asyncio.Task | None = None
         self._compat_missing: list[str] = []
         self._pending_startup_sync = False
+        self._go_mode = None
+        self._go_error = ""
+        self._shim_cls = None
+        self._go_pending = set()
 
     # ------------------------------------------------------------------ config
     @property
@@ -226,7 +247,7 @@ class OpenCodeProviderPlugin(Star):
 
     @property
     def _enabled_plans(self) -> set[str]:
-        return {p for p in SOURCE_IDS if self.config.get("enable_" + p, p == "go")}
+        return {"zen"} if self.config.get("enable_zen", False) else set()
 
     @property
     def _host_config(self):
@@ -422,12 +443,202 @@ class OpenCodeProviderPlugin(Star):
         return restored
 
     # -------------------------------------------------------------- lifecycle
+    def _zen_needed(self):
+        return bool(
+            self._api_key
+            and (
+                self._enabled_plans
+                or source_owned(self._source("zen"))
+                or any(owned(p) and p.get("oc_provider_plan") == "zen" for p in self._providers())
+            )
+        )
+
+    def _probe_go(self):
+        if self._go_mode is not None:
+            return
+        try:
+            self._go_mode = go_adapter_mode(self.manager)
+        except CompatError as exc:
+            self._go_mode = "blocked"
+            self._go_error = str(exc)
+
+    def _ensure_shim(self):
+        if self._go_mode != "backport":
+            return
+        from .go_backport import ProviderOpenCodeGo
+
+        meta = adapter_meta(NATIVE_GO_TYPE)
+        if meta is None:
+            register_provider_adapter(NATIVE_GO_TYPE, "OpenCode Go Provider Adapter")(
+                ProviderOpenCodeGo,
+            )
+        elif getattr(meta, "cls_type", None) is not ProviderOpenCodeGo:
+            raise ValueError("Go 适配器已被其他扩展占用；未覆盖。")
+        self._shim_cls = ProviderOpenCodeGo
+
+    async def _activate_go(self, ids):
+        """Reload only migrated rows or our shim's rows, restoring the active ID."""
+        active = getattr(self.manager, "curr_provider_inst", None)
+        active_id = next((k for k, v in self.manager.inst_map.items() if v is active), None)
+        remembered = getattr(self.manager, "_opencode_previous_go_id", None)
+        expected = getattr(adapter_meta(NATIVE_GO_TYPE), "cls_type", None)
+        errors = 0
+        self._go_pending.update(ids)
+        by_id = {p.get("id"): p for p in self._providers() if isinstance(p, dict)}
+        try:
+            # Match the host's config order for first-time selection rather than
+            # letting hash-set iteration pick the default model at random.
+            for pid in [*by_id, *(self._go_pending - by_id.keys())]:
+                if pid not in self._go_pending:
+                    continue
+                row = by_id.get(pid)
+                if row is None:
+                    self._go_pending.discard(pid)
+                    continue
+                try:
+                    if row.get("enable", True) or pid in self.manager.inst_map:
+                        await self.manager.reload(row)
+                    if row.get("enable", True) and (
+                        not expected or not isinstance(self.manager.inst_map.get(pid), expected)
+                    ):
+                        errors += 1
+                    else:
+                        self._go_pending.discard(pid)
+                except Exception:
+                    errors += 1
+        finally:
+            restore_id = active_id or remembered
+            if restore_id in self.manager.inst_map:
+                self.manager.curr_provider_inst = self.manager.inst_map[restore_id]
+                if restore_id == remembered:
+                    self.manager._opencode_previous_go_id = None
+        if errors:
+            raise ValueError(f"{errors} 个 Go 模型尚未正确加载；配置已保留，可用 /ocsetup 重试。")
+
+    async def _go_sync(self, *, hot, seed=False, force=False):
+        self._probe_go()
+        if self._go_mode == "blocked":
+            return self._go_error
+        async with self._lock:
+            native = self._go_mode == "native"
+            state = self._read_state()
+            go_on = bool(self.config.get("enable_go", True))
+            old = has_legacy(self._sources(), self._providers(), state)
+            existing = native_sources(self._sources())
+            needs_migration = go_on and old
+            entry = state.get("go") or {}
+            handed_off = isinstance(entry, dict) and entry.get("handed_off") is True
+            can_seed = (
+                not native
+                and go_on
+                and self._api_key
+                and not old
+                and not existing
+                and (force or not handed_off)
+            )
+            if not native and (existing or needs_migration or can_seed):
+                self._ensure_shim()
+            models = None
+            if can_seed and seed:
+                # Detect an occupied source ID before fetching a directory.
+                prepare(self._sources(), self._providers(), state, self._api_key, seed_models=[])
+                # Only the fixed official Go endpoint receives the bootstrap key.
+                data = await asyncio.wait_for(
+                    api_get(GO_CATALOG, self._api_key),
+                    timeout=REQUEST_TIMEOUT,
+                )
+                models = upstream_models(data, self._selection("go"))
+            handoff = None
+            if needs_migration or models is not None:
+                # Re-read live config after the network await, under the same
+                # lock that AstrBot's provider dashboard uses for writes.
+                async with self.manager.resource_lock:
+                    sources, rows = self._sources(), self._providers()
+                    handoff = prepare(sources, rows, state, self._api_key, seed_models=models)
+                    if handoff is not None:
+                        conf = self._host_config
+                        conf["provider_sources"] = self.manager.provider_sources_config = (
+                            handoff.sources
+                        )
+                        conf["provider"] = self.manager.providers_config = handoff.rows
+                        try:
+                            conf.save_config()
+                        except Exception:
+                            conf["provider_sources"] = self.manager.provider_sources_config = (
+                                sources
+                            )
+                            conf["provider"] = self.manager.providers_config = rows
+                            raise
+                if handoff is not None:
+                    state["go"] = {"handed_off": True}
+                    saved = self._write_state(state)
+                else:
+                    saved = True
+            else:
+                saved = True
+            if hot:
+                ids = set(handoff.changed_ids) if handoff else set()
+                if not native and self._shim_cls:
+                    source_ids = {s["id"] for s in native_sources(self._sources())}
+                    for p in self._providers():
+                        if (
+                            not isinstance(p, dict)
+                            or p.get("type", NATIVE_GO_TYPE) != NATIVE_GO_TYPE
+                        ):
+                            continue
+                        if p.get("provider_source_id") in source_ids and p.get("enable", True):
+                            pid = p.get("id")
+                            if pid and not isinstance(
+                                self.manager.inst_map.get(pid), self._shim_cls
+                            ):
+                                ids.add(pid)
+                if ids or self._go_pending:
+                    await self._activate_go(ids)
+            if not saved:
+                return "Go 配置已写入，但本地迁移标记未保存；请检查插件数据目录权限。"
+            if handoff:
+                n = len(handoff.changed_ids)
+                return f"Go 已按官方格式接入 {n} 个模型" + ("。" if hot else "，等待宿主加载。")
+            if native:
+                return "Go 由 AstrBot 原生管理，请在「模型提供商」添加或管理 OpenCode Go；/ocusage 可查额度。"
+            if native_sources(self._sources()):
+                return "Go 兼容适配器已就绪，现有模型在「模型提供商」管理。"
+            if not go_on:
+                return "未启用 Go 接入。"
+            if can_seed and not seed:
+                return "Go 兼容适配器已就绪，可用 /ocsetup 导入对话模型。"
+            return "请先在插件配置填写 OpenCode API Key，再使用 /ocsetup。"
+
     async def initialize(self):
         self._compat_missing = missing_host_api(self.manager)
         if self._compat_missing:
-            self._status = "AstrBot 版本不兼容：缺少 " + "、".join(self._compat_missing)
+            self._status = self._compat_blocked()
             logger.warning("OpenCode Provider: %s", self._status)
             return
+        cold = not self._host_already_initialized()
+        self._mark_loaded()
+        try:
+            go_status = await self._go_sync(
+                hot=not cold,
+                seed=not cold and self.config.get("sync_on_startup", True),
+            )
+        except Exception as exc:
+            go_status = "Go 接入未完成：" + _friendly_error(exc)
+        if self._zen_needed():
+            await self._initialize_zen(cold)
+            self._status = go_status + " " + self._status
+        else:
+            self._status = go_status
+        if (
+            cold
+            and self._go_mode == "backport"
+            and self._api_key
+            and self.config.get("enable_go", True)
+            and self.config.get("sync_on_startup", True)
+        ):
+            self._pending_startup_sync = True
+
+    async def _initialize_zen(self, cold_start):
         if not self._api_key:
             return
         try:
@@ -439,8 +650,6 @@ class OpenCodeProviderPlugin(Star):
                 type(exc).__name__,
             )
             return
-        cold_start = not self._host_already_initialized()
-        self._mark_loaded()
         state = self._hydrate_runtime()
 
         if cold_start:
@@ -485,7 +694,7 @@ class OpenCodeProviderPlugin(Star):
             )
             return
         try:
-            await self._sync(catalog)
+            await self._sync_zen(catalog)
         except Exception as exc:  # noqa: BLE001
             self._status = "导入未完成：" + _friendly_error(exc)
             logger.warning(
@@ -593,7 +802,23 @@ class OpenCodeProviderPlugin(Star):
             self._host_config.save_config()
         return errors
 
-    async def _sync(self, catalog=None):
+    async def _sync(self, catalog=None, *, manual=False):
+        blocked = self._compat_blocked()
+        if blocked:
+            raise RuntimeError(blocked)
+        try:
+            go_status = await self._go_sync(hot=True, seed=True, force=manual)
+        except Exception as exc:
+            if not self._zen_needed():
+                raise
+            go_status = "Go 接入未完成：" + _friendly_error(exc)
+        if self._zen_needed():
+            await self._sync_zen(catalog)
+            self._status = go_status + " " + self._status
+        else:
+            self._status = go_status
+
+    async def _sync_zen(self, catalog=None):
         blocked = self._compat_blocked()
         if blocked:
             raise RuntimeError(blocked)
@@ -608,10 +833,10 @@ class OpenCodeProviderPlugin(Star):
             key_changed = (
                 OpenCodeProvider.api_key != api_key or OpenCodeProvider.allow_free != allow_free
             )
-            selections = {plan: self._selection(plan) for plan in SOURCE_IDS}
+            selections = {"zen": self._selection("zen")}
             reports = {}
             problems: list[str] = []
-            for plan in SOURCE_IDS:
+            for plan in ("zen",):
                 selected = selections[plan]
                 # Disabled plans are not imported, so their stale whitelist must
                 # not raise or warn.
@@ -650,7 +875,7 @@ class OpenCodeProviderPlugin(Star):
             loaded = 0
             collision = False
             errors = list(problems)
-            for plan in SOURCE_IDS:
+            for plan in ("zen",):
                 try:
                     plan_loaded, plan_collision, plan_errors = await self._sync_plan(
                         plan,
@@ -805,15 +1030,12 @@ class OpenCodeProviderPlugin(Star):
         if self._in_group(event):
             yield event.plain_result("为保护账户信息，请在私聊中使用 /ocsetup。")
             return
-        if not self._api_key:
-            yield event.plain_result("请先在插件配置填写 OpenCode API Key。")
-            return
         blocked = self._compat_blocked()
         if blocked:
             yield event.plain_result(blocked)
             return
         try:
-            await self._sync()
+            await self._sync(manual=True)
         except Exception as exc:  # noqa: BLE001
             self._status = "导入未完成：" + _friendly_error(exc)
         yield event.plain_result(self._status)
@@ -824,16 +1046,37 @@ class OpenCodeProviderPlugin(Star):
         if self._in_group(event):
             yield event.plain_result("为保护账户信息，请在私聊中使用 /ocusage。")
             return
-        if not self._api_key:
-            yield event.plain_result("尚未配置 OpenCode API Key。")
-            return
-        if not self.config.get("enable_go", True):
-            yield event.plain_result("未启用 Go 计划；OpenCode 未提供 Zen 的额度接口。")
-            return
         try:
-            output = usage_text(await self._get(USAGE))
+            if self._compat_blocked():
+                raise ValueError(self._compat_blocked())
+            self._probe_go()
+            if self._go_mode == "blocked":
+                raise ValueError(self._go_error)
+            source = source_for_usage(self._sources())
+            # Use the host's env-key expansion, on a copy, never mutating the
+            # source or persisting the expanded secret. Never pick an arbitrary
+            # working key among several accounts or send a proxy gateway's key.
+            keys = key_list(source.get("key"))
+            if any(key.startswith("$") for key in keys):
+                resolve = getattr(self.manager, "_resolve_env_key_list", None)
+                if not callable(resolve):
+                    raise ValueError("此版本无法解析供应商的环境变量 Key。")
+                keys = key_list(resolve({"id": source.get("id"), "key": keys}).get("key"))
+            unique = set(keys)
+            if len(unique) != 1 or any(key.startswith("$") for key in unique):
+                raise ValueError("Go 供应商须有一个可确定的账户 Key；未发送请求。")
+            proxy = source.get("proxy")
+            if proxy is not None and not isinstance(proxy, str):
+                raise ValueError("Go 供应商的代理地址格式无效。")
+            options = {"proxy": proxy} if proxy and proxy.strip() else {}
+            output = usage_text(await api_get(USAGE, next(iter(unique)), **options))
         except Exception as exc:  # noqa: BLE001
-            output = "用量查询失败：" + _friendly_error(exc)
+            if isinstance(exc, OpenCodeHTTPError) and exc.status == 401:
+                output = (
+                    "用量查询失败：API Key 无效或已吊销，请在「模型提供商」更新 Go 来源的 Key。"
+                )
+            else:
+                output = "用量查询失败：" + _friendly_error(exc)
         yield event.plain_result(output)
 
     # -------------------------------------------------------------- teardown
@@ -850,14 +1093,14 @@ class OpenCodeProviderPlugin(Star):
                     state = self._read_state()
                     self._ensure_salt(state)
                     errors: list[str] = []
-                    for plan in SOURCE_IDS:
+                    for plan in ("zen",):
                         source = self._source(plan)
                         if source_owned(source):
                             self._snapshot(state, plan, source, preserve_filter=True)
                             errors.extend(await self._remove_source(source))
                     self._write_state(state)
                     for cfg in list(self._providers()):
-                        if owned(cfg):
+                        if owned(cfg) and cfg.get("oc_provider_plan") == "zen":
                             await self._delete_provider(
                                 cfg.get("id"), errors, str(cfg.get("model"))
                             )
@@ -873,4 +1116,25 @@ class OpenCodeProviderPlugin(Star):
                     type(exc).__name__,
                 )
             finally:
-                self._unregister()
+                if self._registered:
+                    self._unregister()
+                if self._shim_cls is not None:
+                    # Retain source and model rows for the next hot load or
+                    # a .5 start without this plugin. Never terminate native.
+                    try:
+                        active = getattr(self.manager, "curr_provider_inst", None)
+                        if isinstance(active, self._shim_cls):
+                            self.manager._opencode_previous_go_id = next(
+                                (
+                                    pid
+                                    for pid, obj in self.manager.inst_map.items()
+                                    if obj is active
+                                ),
+                                None,
+                            )
+                        for pid, instance in list(self.manager.inst_map.items()):
+                            if isinstance(instance, self._shim_cls):
+                                await self.manager.terminate_provider(pid)
+                    finally:
+                        unregister_adapter(NATIVE_GO_TYPE, self._shim_cls)
+                        self._shim_cls = None
